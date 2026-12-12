@@ -1,0 +1,18 @@
+project:
+  type: website
+  resources:
+    - assets/*.js
+lang: zh
+website:
+  title: Yizhe Zhao
+  site-url: https://eddie-yz.github.io
+  navbar:
+    right:
+      - text: GitHub
+        href: https://github.com/Eddie-yz
+format:
+  html:
+    theme: cosmo
+    css: styles.css
+    html-math-method: mathjax
+    include-in-header: _analytics.html

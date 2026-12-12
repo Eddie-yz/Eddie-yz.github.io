@@ -1,0 +1,37 @@
+---
+title: "用一段圆弧理解道路曲率"
+description: "保持行驶距离不变，拖动滑块，看半径如何改变道路的转向角。"
+date: 2026-12-12
+categories: [几何, 可视化]
+---
+
+沿着一条半径恒定的弯道前进，每走一米，车头方向会改变多少？这个变化率就是曲率。圆弧的半径为 $R$ 时，曲率为 $\kappa=1/R$。如果沿圆弧走过的距离为 $s$，方向改变的角度为
+
+$$
+\Delta\theta = \kappa s = \frac{s}{R} \quad \text{（弧度）}.
+$$
+
+## 保持距离，改变半径
+
+下图固定弧长为 40 米。每条曲线都从左侧的圆点水平出发。把半径调小，观察终点的位置和转向角怎样变化。
+
+```{=html}
+<div class="road-demo" data-demo="road-curvature">
+  <svg viewBox="0 0 480 220" role="img" aria-label="固定弧长下的道路中心线，向右出发后向上转弯">
+    <path d="M 50 190 H 440" stroke="#8ba89a" stroke-dasharray="5 6" fill="none"></path>
+    <path class="arc" fill="none" stroke="#126956" stroke-width="6" stroke-linecap="round"></path>
+    <circle cx="50" cy="190" r="6" fill="#17332f"></circle>
+  </svg>
+  <label>半径（米） <input type="range" min="20" max="160" step="1" value="80"></label>
+  <p><output></output></p>
+</div>
+<script src="../../assets/curvature.js" defer></script>
+```
+
+同样走过 40 米，半径减半时，转向角会加倍。
+
+| 半径（米） | 曲率（每米） | 转向角（度） |
+|---:|---:|---:|
+| 40 | 0.0250 | 57.3 |
+| 80 | 0.0125 | 28.6 |
+| 160 | 0.00625 | 14.3 |

@@ -1,0 +1,10 @@
+:root { --ink: #17332f; --green: #126956; }
+body { color: var(--ink); }
+.navbar { background: var(--ink); }
+h1, h2 { letter-spacing: -.035em; }
+a { color: var(--green); }
+.quarto-title-block { margin: 2.5rem 0; }
+.road-demo { background: #edf5f1; border: 1px solid #c6d9d1; border-radius: 12px; padding: 1.25rem; }
+.road-demo svg { display: block; width: 100%; max-height: 19rem; }
+.road-demo input { width: min(100%, 22rem); accent-color: var(--green); vertical-align: middle; }
+.road-demo output { font-variant-numeric: tabular-nums; }

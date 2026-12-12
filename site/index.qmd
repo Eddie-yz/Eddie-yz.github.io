@@ -1,0 +1,11 @@
+---
+title: "技术笔记"
+description: "Yizhe Zhao 的个人技术博客"
+listing:
+  contents: posts
+  type: default
+  fields: [title, description, date]
+  sort: "date desc"
+  sort-ui: false
+  filter-ui: false
+---
