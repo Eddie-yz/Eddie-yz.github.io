@@ -1,7 +1,5 @@
 project:
   type: website
-  resources:
-    - assets/*.js
 lang: en
 website:
   title: Eddie Zhao

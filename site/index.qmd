@@ -5,7 +5,8 @@ listing:
   contents: posts
   type: default
   fields: [title, description, date]
-  sort: "date desc"
+  date-format: "MMMM YYYY"
+  sort: "date asc"
   sort-ui: false
   filter-ui: false
 ---

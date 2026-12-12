@@ -4,7 +4,7 @@ A personal technical blog by Eddie Zhao, written in Markdown and published with 
 
 ## Write a post
 
-Each post lives in its own folder under `site/posts/`. Copy `site/posts/curvature/` to start from a working example with equations, a table, and an interactive figure. Edit the title, description, date, categories, and body in `index.qmd`. Place images alongside the post and reference them with `![Image description](filename.png)`.
+Each post lives in its own folder under `site/posts/`. Create an `index.qmd` with a title and a quoted year-month date, such as `date: "2026-08"`. Write the body below the YAML header. Place images alongside the post and reference them with `![Image description](filename.png)`.
 
 English is the default for articles, titles, captions, and interactive controls. Posts inherit the author name Eddie Zhao from `site/posts/_metadata.yml`.
 
@@ -20,4 +20,4 @@ Push your changes to `master`. The **Publish Quarto blog** workflow builds the s
 
 Create a GA4 web data stream for `https://eddie-yz.github.io`. In the repository, open **Settings → Secrets and variables → Actions → Variables** and save the measurement ID (beginning with `G-`) as `GA4_MEASUREMENT_ID`. Run the publishing workflow again to enable analytics. The site can publish without an ID, and local previews omit the tracking script by default.
 
-After publishing, open the GA4 Realtime report and check for `page_view` and `demo_interaction`. Each interactive figure sends its event the first time a reader moves its slider during a page view. To compare figures by name, create an event-scoped custom dimension for the `demo_name` event parameter. Use the Pages and screens report to explore article views and trends by page path and date.
+After publishing, open the GA4 Realtime report and check for `page_view`. Use the Pages and screens report to explore article views and trends by page path and date.
