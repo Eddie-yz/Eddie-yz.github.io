@@ -2,9 +2,9 @@ project:
   type: website
   resources:
     - assets/*.js
-lang: zh
+lang: en
 website:
-  title: Yizhe Zhao
+  title: Eddie Zhao
   site-url: https://eddie-yz.github.io
   navbar:
     right:

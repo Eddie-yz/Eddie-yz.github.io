@@ -8,7 +8,7 @@ for (const demo of document.querySelectorAll('[data-demo="road-curvature"]')) {
     const x = 50 + r * Math.sin(angle);
     const y = 190 - r * (1 - Math.cos(angle));
     demo.querySelector(".arc").setAttribute("d", `M 50 190 A ${r} ${r} 0 0 0 ${x} ${y}`);
-    demo.querySelector("output").value = `半径 ${radius} 米 · 转向角 ${(angle * 180 / Math.PI).toFixed(1)}°`;
+    demo.querySelector("output").value = `Radius ${radius} m · Heading change ${(angle * 180 / Math.PI).toFixed(1)}°`;
   }
   draw();
   slider.addEventListener("input", draw);

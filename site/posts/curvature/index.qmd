@@ -1,36 +1,36 @@
 ---
-title: "用一段圆弧理解道路曲率"
-description: "保持行驶距离不变，拖动滑块，看半径如何改变道路的转向角。"
+title: "Understanding Road Curvature with a Circular Arc"
+description: "Keep the distance fixed and vary the radius to see how far a vehicle turns."
 date: 2026-12-12
-categories: [几何, 可视化]
+categories: [Geometry, Visualization]
 ---
 
-沿着一条半径恒定的弯道前进，每走一米，车头方向会改变多少？这个变化率就是曲率。圆弧的半径为 $R$ 时，曲率为 $\kappa=1/R$。如果沿圆弧走过的距离为 $s$，方向改变的角度为
+How much does your heading change with each meter you travel along a bend? Curvature measures that rate of change. On a circular arc of radius $R$, the curvature is $\kappa = 1/R$. After traveling a distance $s$ along the arc, your heading changes by
 
 $$
-\Delta\theta = \kappa s = \frac{s}{R} \quad \text{（弧度）}.
+\Delta\theta = \kappa s = \frac{s}{R} \quad \text{(radians)}.
 $$
 
-## 保持距离，改变半径
+## One distance, different radii
 
-下图固定弧长为 40 米。每条曲线都从左侧的圆点水平出发。把半径调小，观察终点的位置和转向角怎样变化。
+Each arc is 40 meters long and starts at the dot, pointing to the right. Move the slider toward a smaller radius and watch how the endpoint and heading change.
 
 ```{=html}
 <div class="road-demo" data-demo="road-curvature">
-  <svg viewBox="0 0 480 220" role="img" aria-label="固定弧长下的道路中心线，向右出发后向上转弯">
+  <svg viewBox="0 0 480 220" role="img" aria-label="A road centerline of fixed length starts to the right and curves upward">
     <path d="M 50 190 H 440" stroke="#8ba89a" stroke-dasharray="5 6" fill="none"></path>
     <path class="arc" fill="none" stroke="#126956" stroke-width="6" stroke-linecap="round"></path>
     <circle cx="50" cy="190" r="6" fill="#17332f"></circle>
   </svg>
-  <label>半径（米） <input type="range" min="20" max="160" step="1" value="80"></label>
+  <label>Radius (meters) <input type="range" min="20" max="160" step="1" value="80"></label>
   <p><output></output></p>
 </div>
 <script src="../../assets/curvature.js" defer></script>
 ```
 
-同样走过 40 米，半径减半时，转向角会加倍。
+Over the same 40 meters, halving the radius doubles the change in heading.
 
-| 半径（米） | 曲率（每米） | 转向角（度） |
+| Radius (m) | Curvature (1/m) | Heading change (degrees) |
 |---:|---:|---:|
 | 40 | 0.0250 | 57.3 |
 | 80 | 0.0125 | 28.6 |

@@ -1,6 +1,6 @@
 ---
-title: "技术笔记"
-description: "Yizhe Zhao 的个人技术博客"
+title: "Technical Notes"
+description: "Technical notes by Eddie Zhao"
 listing:
   contents: posts
   type: default
