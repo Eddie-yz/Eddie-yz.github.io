@@ -15,9 +15,3 @@ On macOS, double-click `preview.command`. Alternatively, install Quarto CLI 1.8.
 ## Publish
 
 Push your changes to `master`. The **Publish Quarto blog** workflow builds the site and deploys it to GitHub Pages. In the repository settings, the Pages publishing source should be **GitHub Actions**. The workflow publishes the output from `site/`. The repository root also contains the original homepage.
-
-## Analytics
-
-The publishing workflow adds GA4 measurement ID `G-R2CNX516R7` to the live site. To switch data streams, set the repository variable `GA4_MEASUREMENT_ID` and rerun the workflow. Local previews omit the tracking script.
-
-Use the Pages and screens report to compare article views by page path and date. The asynchronous RL article sends `demo_interaction` on the first control interaction with each figure per page load. Register `demo_name` as an event-scoped custom dimension in GA4 to break down these events by figure.
