@@ -1,0 +1,16 @@
+.rl-demo,.pair { padding:1rem; border:1px solid #aac9bd; border-radius:.5rem; margin:1rem 0; }
+.rl-demo label { display:inline-flex; flex-direction:column; margin:.2rem .7rem .6rem 0; font-size:.92rem; }
+.rl-demo input { accent-color:#126956; max-width:100%; }
+.rl-demo svg { display:block; width:100%; height:auto; }
+.rl-demo output { white-space:pre-line; display:block; font-variant-numeric:tabular-nums; }
+.rl-demo button { margin:.5rem .5rem .3rem 0; border:1px solid #aac9bd; background:#f0f7f4; color:#17332f; border-radius:.3rem; padding:.3rem .65rem; }
+.scroll-table,main .quarto-table-container,main .cell-output-display {overflow-x:auto;}
+main table.table {display:block;overflow-x:auto;max-width:100%;}
+.scroll-table table {min-width:26rem;border-collapse:collapse;width:100%;}
+.scroll-table th,.scroll-table td {padding:.5rem .65rem;border-bottom:1px solid #c8d8d1;text-align:left;}
+.pair {display:grid; grid-template-columns:minmax(8rem,1fr) 2fr;gap:.3rem;}
+.pair b {grid-column:span 2;} .pair meter {width:100%;align-self:center;}
+.rl-lane {display:flex;align-items:stretch;gap:2px;margin:.4rem 0;overflow-x:auto;font-size:.82rem;}
+.rl-lane strong {flex:0 0 5.3rem;align-self:center;}
+.rl-lane span {background:#f0f5f2;border-bottom:3px solid #adb9b2;padding:.4rem .2rem;min-width:1.65rem;text-align:center;flex:1;}
+.rl-lane .future {opacity:.5;} .rl-lane .current {outline:2px solid #17332f;outline-offset:-2px;font-weight:bold;}

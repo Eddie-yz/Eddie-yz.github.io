@@ -1,4 +1,2168 @@
 ---
-title: "Asynchronous RL"
+title: "Rethinking PPO in Asynchronous Reinforcement Learning"
+subtitle: "From Policy Staleness and V-trace to IMPACT and Decoupled PPO"
 date: "2026-12"
+toc: true
+toc-depth: 2
+css: article.css
+resources: [article.js]
 ---
+
+## 1. Background
+
+Say I collect a batch of experience and take two optimizer steps on it. By the second step, the policy I'm updating is already different from the one that picked the actions. I haven't added any rollout workers or queues. This happens in ordinary [PPO](#ref-ppo), and it's what made me want to look more closely at the word *stale*.
+
+Two kinds of efficiency matter here.
+
+- **Sample efficiency:** extracting more learning signals from each interaction with the environment.
+- **Computational efficiency:** making better use of computational resources by parallelizing environment simulation, policy inference, and model optimization.
+
+PPO addresses the first problem by allowing multiple optimization epochs over the same batch of experience. Asynchronous RL addresses the second by allowing rollout workers and learners to operate concurrently instead of waiting for each other at every training iteration.
+
+In one case the learner moves on while the batch stays put. In the other, a worker can still be collecting a batch while the learner moves on. Either way, I end up training on actions an earlier policy chose.
+
+The question I care about is what to do with one of those actions. If I know how likely it was under both policies, I can reweight it. But what about the rewards that came several steps later? Those depend on other actions the old policy chose. How much of that future do I need to correct?
+
+These questions have become increasingly relevant with the recent resurgence of asynchronous RL in large language model training. However, many of the underlying ideas were already explored in traditional reinforcement learning several years ago.
+
+I’ll start with PPO and [IMPALA](#ref-impala), because they give surprisingly different answers to that question. Then I’ll look at what the experiments actually compared. In particular, I want to know when the extra machinery buys something in continuous control.
+
+**Figure 1. Two Dimensions of RL Training Efficiency**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Goal</th><th>Training decision</th><th>Result</th></tr></thead><tbody><tr><td>Sample efficiency</td><td>Reuse a rollout for several PPO epochs</td><td>Learner changes while data stays fixed</td></tr><tr><td>Computational efficiency</td><td>Overlap collection and learning</td><td>Workers collect with earlier weights</td></tr></tbody></table></div>
+```
+
+Both routes can separate the learner from the policy that collected its data.
+
+
+## 2. A Quick Recap of PPO
+
+I find it easier to see the issue with one batch and one learner. Here’s what changes over a few ordinary [PPO](#ref-ppo) updates.
+
+### 2.1 From Policy Gradient to Proximal Policy Optimization
+
+The basic policy gradient objective can be expressed as
+
+$$
+\nabla_\theta J(\theta)
+=
+\mathbb{E}_{s_t,a_t\sim\pi_\theta}
+\left[
+\nabla_\theta\log\pi_\theta(a_t|s_t)
+A^{\pi_\theta}(s_t,a_t)
+\right].
+$$
+
+A straightforward implementation would collect experience using the current policy, estimate the advantages, perform a gradient update, and repeat.
+
+Collecting another batch after every gradient step can be expensive. I'd like to get a few more updates out of this one. The catch is that each update changes the policy while every sampled action in the batch stays the same.
+
+[TRPO](#ref-trpo) addresses this problem by constructing a local surrogate objective and constraining the divergence between the old and new policies. [PPO](#ref-ppo) introduces a simpler alternative that can be optimized using standard first-order methods.
+
+I'll use the following notation throughout.
+
+| Symbol | Meaning |
+|---|---|
+| $\pi_b$ | Behavior policy that generated the experience |
+| $\pi_\theta$ | Current policy being optimized |
+| $\pi_p$ | Proximal or reference policy |
+| $V^\pi$ | Value function associated with policy $\pi$ |
+| $A^\pi$ | Advantage function associated with policy $\pi$ |
+
+In standard PPO, the behavior policy and the proximal policy are the same:
+
+$$
+\pi_b=\pi_p.
+$$
+
+This is the identity I'll come back to when looking at whose advantage PPO needs.
+
+### 2.2 Importance Sampling and Proximal Clipping
+
+The clipped [PPO](#ref-ppo) objective is
+
+$$
+L^{\mathrm{PPO}}(\theta)
+=
+\mathbb{E}_{(s_t,a_t)\sim\pi_b}
+\left[
+\min\left(
+r_t(\theta)\hat A_t,
+\operatorname{clip}
+(r_t(\theta),1-\epsilon,1+\epsilon)\hat A_t
+\right)
+\right],
+$$
+
+where
+
+$$
+r_t(\theta)
+=
+\frac{\pi_\theta(a_t|s_t)}
+{\pi_b(a_t|s_t)}.
+$$
+
+There are two distinct ideas embedded in this objective.
+
+First, the probability ratio performs action-level importance sampling. It accounts for the difference between the probability of an action under the current policy and its probability under the policy that actually sampled it.
+
+Second, the clipping mechanism limits the incentive to move the policy too far in a favorable direction.
+
+For a positive advantage, increasing the probability of the sampled action is beneficial. However, once the ratio exceeds $1+\epsilon$, the clipped objective becomes constant with respect to that ratio.
+
+For a negative advantage, the opposite applies. Reducing the probability of the action is beneficial, but the objective becomes constant once the ratio falls below $1-\epsilon$.
+
+This explains an important property of PPO: a sample can contribute a nonzero objective value while contributing zero gradient to the clipped actor surrogate.
+
+The objective has not become zero. It has simply become locally insensitive to further movement in that direction.
+
+**Figure 2. Understanding PPO Clipping**
+
+```{=html}
+<div class="rl-demo" data-figure="2"><p>Actor surrogate only. The flat region changes sides with the advantage sign.</p></div>
+```
+
+
+It is worth emphasizing that PPO clipping is not a hard constraint on the probability ratio or on KL divergence. It removes particular incentives from the objective, but shared model parameters, other samples, and subsequent optimizer updates can still move a probability ratio outside the clipping interval.
+
+Some PPO implementations additionally monitor KL divergence, adapt the learning rate, or terminate optimization early. These mechanisms complement clipping rather than being mathematically equivalent to it.
+
+### 2.3 Sample Reuse Naturally Creates Policy Lag
+
+Consider a [PPO](#ref-ppo) iteration in which we collect a batch of experience using policy $\pi_0$, followed by a sequence of optimizer updates:
+
+$$
+\pi_0\rightarrow\pi_1\rightarrow\pi_2
+\rightarrow\cdots\rightarrow\pi_N.
+$$
+
+The training data remains fixed while the policy changes.
+
+After the first update, the policy being optimized is already different from the policy that generated the data. The mismatch generally becomes larger as optimization proceeds.
+
+In this sense, even synchronous PPO involves a limited form of off-policy optimization within each rollout iteration.
+
+The key assumption is not that the learner and behavior policies remain identical. Rather, it is that the changes remain sufficiently small for the local surrogate objective to remain informative.
+
+**Figure 3. Policy Lag Within a PPO Iteration**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Rollout</th><th>Update 1</th><th>Update 2</th><th>Update N</th><th>Next rollout</th></tr></thead><tbody><tr><td>V0 → fixed batch</td><td>V0 data → V1</td><td>V0 data → V2</td><td>V0 data → VN</td><td>Fresh data from VN</td></tr></tbody></table></div>
+```
+
+
+## 3. IMPALA and V-trace: A Different Response to Policy Lag
+
+### 3.1 Two Research Directions, One Shared Problem
+
+I like reading [PPO](#ref-ppo) and [IMPALA](#ref-impala) side by side. They appeared about a year apart, and each starts with a different answer to a practical question: what part of training is costing me time?
+
+PPO was introduced by OpenAI in 2017. IMPALA was introduced by DeepMind in early 2018 and published at ICML that year.
+
+The two research teams approached training efficiency from different directions.
+
+PPO aimed to improve the utilization of collected experience. Instead of generating new experience after every optimizer step, it allowed multiple optimization passes over the same batch of data.
+
+IMPALA aimed to improve computational throughput. It separated rollout actors from learners, allowing environment interaction and model optimization to proceed concurrently.
+
+Despite their different motivations, both approaches encountered a similar phenomenon: a discrepancy between the behavior policy and the policy being optimized.
+
+| | PPO | IMPALA |
+|---|---|---|
+| Primary motivation | Sample efficiency and stable optimization | Distributed training throughput |
+| Efficiency mechanism | Multiple optimization passes | Concurrent actors and learner |
+| Source of policy lag | Repeated updates on fixed data | Asynchronous collection and learning |
+| Main response | Local surrogate and proximal clipping | Off-policy actor-critic correction |
+
+That's my reading of the connection. The two papers frame their own research questions differently.
+
+The important distinction is how they respond to the resulting mismatch.
+
+PPO tries to keep policy changes sufficiently small so that experience collected under the old policy remains useful for local policy improvement.
+
+IMPALA instead attempts to estimate value functions and policy gradients for a learner policy using trajectories generated by a different behavior policy.
+
+One approach primarily controls how far the policy moves. The other explicitly corrects what can be learned from another policy's experience.
+
+**Figure 4. PPO vs. IMPALA**
+
+```{=html}
+<div class="rl-demo" data-figure="4"><p>Illustrative sequence. PPO alternates collection and optimization. IMPALA workers collect during learner updates.</p><noscript><p>PPO: collect V0 → workers wait through V1, V2, V3 → collect V3. IMPALA: workers can still generate with V0 or V1 while the learner advances to V3.</p></noscript></div>
+```
+
+
+### 3.2 The Asynchronous Actor-Learner Architecture
+
+[IMPALA](#ref-impala), short for Importance Weighted Actor-Learner Architectures, decouples environment interaction from learning.
+
+Distributed actors generate trajectories using local copies of the policy. These trajectories are sent to a centralized learner, which performs model updates and makes newer parameters available to the actors.
+
+An actor may generate a trajectory using policy version 7 while the learner has already reached version 10. By the time the trajectory is consumed, the learner may have advanced even further.
+
+The policy mismatch is therefore not just a consequence of reusing experience. It is an inherent consequence of the asynchronous architecture.
+
+This makes ordinary on-policy value estimation problematic. The observed future actions were sampled from the behavior policy, while the learner is interested in the expected return under another policy.
+
+Correcting only the probability of the current action does not generally correct this discrepancy in the continuation of the trajectory.
+
+### 3.3 V-trace
+
+[IMPALA](#ref-impala) introduces V-trace to address this problem.
+
+Let $\mu$ denote the behavior policy and $\pi$ denote the target policy for off-policy evaluation. Define two truncated importance sampling coefficients:
+
+$$
+\rho_t
+=
+\min\left(
+\bar\rho,
+\frac{\pi(a_t|s_t)}
+{\mu(a_t|s_t)}
+\right),
+$$
+
+$$
+c_t
+=
+\min\left(
+\bar c,
+\frac{\pi(a_t|s_t)}
+{\mu(a_t|s_t)}
+\right).
+$$
+
+The temporal difference residual is
+
+$$
+\delta_t
+=
+r_t+\gamma V(s_{t+1})-V(s_t).
+$$
+
+The V-trace value target is
+
+$$
+v_t
+=
+V(s_t)
++
+\sum_{k=t}^{t+n-1}
+\gamma^{k-t}
+\left(
+\prod_{i=t}^{k-1}c_i
+\right)
+\rho_k\delta_k.
+$$
+
+The two coefficients play different roles.
+
+The coefficient $\rho_k$ corrects the contribution of the TD residual at a particular time step. The product of $c_i$ determines how strongly subsequent residuals influence an earlier value estimate.
+
+The resulting value target can also be used to construct a corrected action-value estimate:
+
+$$
+q_t=r_t+\gamma v_{t+1}.
+$$
+
+The corresponding actor gradient takes the form
+
+$$
+g_t
+=
+\rho_t^{\mathrm{PG}}
+\nabla_\theta\log\pi_\theta(a_t|s_t)
+\left[
+r_t+\gamma v_{t+1}-V(s_t)
+\right],
+$$
+
+where the policy-gradient importance ratio may have its own truncation threshold.
+
+This formulation addresses both the probability of the current action and the mismatch in future trajectory continuation.
+
+**Figure 5. What V-trace Corrects**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Quantity</th><th>At time t</th><th>At t + 1</th><th>At t + 2</th></tr></thead><tbody><tr><td>Actor update</td><td>Current-action ratio × advantage</td><td>Bootstrap with corrected value</td><td></td></tr><tr><td>V-trace value correction</td><td>ρₜ δₜ</td><td>γ cₜ ρₜ₊₁ δₜ₊₁</td><td>γ² cₜ cₜ₊₁ ρₜ₊₂ δₜ₊₂</td></tr><tr><td>GAE residuals</td><td>δₜ</td><td>γλ δₜ₊₁</td><td>(γλ)² δₜ₊₂</td></tr></tbody></table></div>
+```
+
+The actor ratio weights the sampled action. Trace coefficients carry later value corrections backward.
+
+
+V-trace does not provide an unrestricted solution to arbitrary off-policy learning. Its truncation mechanism is deliberately designed to trade some correction accuracy for lower variance.
+
+Under the assumptions studied in the original paper, truncating $\rho$ can change the policy whose value is estimated. The trace coefficients $c$ primarily affect the propagation of information and convergence behavior rather than the same fixed-point policy.
+
+This distinction becomes important when evaluating V-trace as a potential component of other algorithms.
+
+## 4. Why Did PPO Become the Dominant Approach?
+
+[PPO](#ref-ppo) and [IMPALA](#ref-impala) appeared within a relatively short period of each other. Yet PPO became a particularly common baseline for continuous control and robotics, while IMPALA did not achieve the same level of visibility in those domains as a complete training algorithm.
+
+My guess starts with what it takes to try each method on a control task.
+
+PPO is relatively simple to implement and integrates naturally with batched Actor-Critic training. Its multi-epoch optimization provides a straightforward mechanism for reusing expensive environment experience.
+
+IMPALA, on the other hand, was designed around a distributed architecture. Its computational advantages depend on the cost of collecting data, the communication overhead, and the extent to which asynchronous execution improves hardware utilization.
+
+The emergence of massively parallel GPU-based simulation also changed the trade-off. In many robotics workloads, thousands of environments can be stepped concurrently, and inference can be performed efficiently over large batches. This can make synchronous PPO surprisingly effective.
+
+These are reasonable engineering explanations, not established causal findings about industry adoption. Public implementations and benchmarks provide evidence of PPO's popularity, but they do not isolate why particular algorithms were adopted.
+
+More importantly, the success of PPO should not be interpreted as evidence that the problems addressed by IMPALA are irrelevant.
+
+It is useful to distinguish IMPALA as a complete algorithm from its two major technical ideas:
+
+- Asynchronous actor-learner execution.
+- V-trace off-policy value estimation.
+
+Both ideas remain relevant even if PPO is used as the main policy optimization algorithm.
+
+**Figure 6. Parallel Research Directions**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Research direction</th><th>Early work</th><th>Later developments</th></tr></thead><tbody><tr><td>Local policy improvement</td><td><a href="#ref-trpo">TRPO</a> (2015) → PPO (2017)</td><td>GePPO (2021) · Decoupled PPO (2022)</td></tr><tr><td>Distributed learning</td><td><a href="#ref-a3c">A3C</a> (2016) → IMPALA (2018)</td><td>IMPACT (2020) · Sample Factory (2020)</td></tr></tbody></table></div>
+```
+
+Conceptual connections across research programs. PPO appeared as a preprint in 2017.
+
+
+## 5. Why Does Standard PPO Not Correct Future Values?
+
+This is the part of [PPO](#ref-ppo) I wanted to understand when I started reading about [V-trace](#ref-impala).
+
+Both PPO and IMPALA encounter discrepancies between behavior and learner policies. Why does standard PPO primarily correct the probability ratio of the sampled action, while IMPALA also corrects the value estimates associated with the future trajectory?
+
+Is temporal value correction theoretically unnecessary in PPO, or has it simply been found to provide limited empirical benefits?
+
+For me, the distinction clicked when I wrote down the policy improvement identity and checked which policy appears in each term.
+
+### 5.1 Old Policy Advantage Is Not Necessarily Wrong
+
+Consider the [performance difference lemma](#ref-kakade). For a discounted MDP, define the normalized discounted state occupancy distribution as
+
+$$
+d^\pi(s)
+=
+(1-\gamma)
+\sum_{t=0}^{\infty}
+\gamma^t
+\Pr_\pi(s_t=s).
+$$
+
+The performance difference between two policies can be written exactly as
+
+$$
+J(\pi_\theta)-J(\pi_b)
+=
+\frac{1}{1-\gamma}
+\mathbb{E}_{\substack{
+s\sim d^{\pi_\theta}\\
+a\sim\pi_\theta
+}}
+\left[
+A^{\pi_b}(s,a)
+\right].
+$$
+
+An interesting property of this expression is that it evaluates the performance difference using the advantage function of the old policy.
+
+The state and action distributions correspond to the new policy, but the advantage corresponds to the old policy.
+
+Using the old advantage is therefore not, by itself, an approximation.
+
+The approximation enters when we replace the new state visitation distribution with the old one:
+
+$$
+d^{\pi_\theta}(s)
+\approx
+d^{\pi_b}(s).
+$$
+
+We can then express the resulting surrogate using experience collected under $\pi_b$:
+
+$$
+L_{\pi_b}(\pi_\theta)
+=
+\mathbb{E}_{\substack{
+s\sim d^{\pi_b}\\
+a\sim\pi_b
+}}
+\left[
+\frac{\pi_\theta(a|s)}
+{\pi_b(a|s)}
+A^{\pi_b}(s,a)
+\right].
+$$
+
+The action-level probability ratio is obtained through importance sampling. The use of the old state visitation distribution is the significant approximation.
+
+[TRPO](#ref-trpo) provides a theoretical motivation for controlling policy divergence so that this local approximation remains useful. [PPO](#ref-ppo) adopts a simpler clipped objective inspired by the same idea, although its clipping mechanism does not inherit all of TRPO's theoretical guarantees.
+
+This explains why standard PPO does not need to estimate the advantage of the current policy after every gradient update. Its local surrogate is deliberately constructed around a reference policy.
+
+Replacing $A^{\pi_b}$ with $A^{\pi_\theta}$ is not simply a more accurate implementation of the original PPO objective. It changes the optimization framework.
+
+**Figure 7. Where PPO Makes Its Approximation**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Identity or surrogate</th><th>States</th><th>Actions</th><th>Advantage</th></tr></thead><tbody><tr><td>Performance difference</td><td>Current occupancy</td><td>Current policy</td><td>Old policy</td></tr><tr><td>Local surrogate → PPO clipping</td><td>Old occupancy</td><td>Reweighted to current</td><td>Old policy</td></tr></tbody></table></div>
+```
+
+The old-policy advantage already appears in the exact performance difference identity.
+
+
+### 5.2 Policy Improvement vs. Off-Policy Policy Evaluation
+
+With those references written out, [PPO](#ref-ppo) and [IMPALA](#ref-impala) are easier to tell apart.
+
+PPO is constructed around local policy improvement: given an estimate of the old policy's advantage, find a nearby policy that performs better.
+
+IMPALA is constructed around off-policy Actor-Critic learning: given experience from a behavior policy, estimate value functions and policy gradients relevant to the target policy.
+
+| | Standard PPO | IMPALA |
+|---|---|---|
+| Optimization perspective | Local policy improvement | Off-policy Actor-Critic |
+| Desired advantage reference | Old policy | Target policy |
+| Main source of data | Recent rollout batch | Asynchronous trajectories |
+| Main stabilization mechanism | Proximal clipping | Truncated importance sampling |
+| Temporal value correction | Not intrinsic | V-trace |
+
+This is the fundamental theoretical reason why PPO does not include V-trace as a necessary component of its original objective.
+
+It does not mean that value estimation errors are unimportant in PPO.
+
+### 5.3 Critic Lag Still Exists in Standard PPO
+
+Consider a standard [PPO](#ref-ppo) training iteration. Experience is collected under policy $\pi_0$, and advantages and value targets are calculated.
+
+The actor subsequently changes from $\pi_0$ to $\pi_N$ through multiple optimization steps. Meanwhile, the critic is trained on targets derived from the experience of $\pi_0$.
+
+Even if the critic fits those targets perfectly, it is not necessarily estimating $V^{\pi_N}$.
+
+Within the original local surrogate interpretation, this is not inherently problematic. The more interesting issue occurs at the beginning of the next rollout iteration.
+
+The new rollout is generated by $\pi_N$, while the critic may still primarily reflect earlier policies.
+
+As a result, the newly collected trajectory may be evaluated using a partially stale value estimator.
+
+There are two distinct issues here:
+
+1. **Critic fitting error:** the critic has not sufficiently learned the value function associated with its training data.
+2. **Policy-induced value mismatch:** the target value function has changed because the policy itself has changed.
+
+Standard PPO relies on repeated collection of fresh experience and sufficiently stable policy updates to keep these errors manageable.
+
+Recomputing advantages with a newly optimized critic can reduce some fitting errors. However, recomputation alone does not explicitly correct the fact that a historical trajectory may have been generated by a different policy.
+
+**Figure 8. Actor and Critic Lag Across PPO Iterations**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Iteration</th><th>Rollout</th><th>Actor optimization</th><th>Critic supervision</th></tr></thead><tbody><tr><td>k</td><td>Policy k</td><td>k → k+1</td><td>Targets from rollout k</td></tr><tr><td>k+1</td><td>Policy k+1</td><td>k+1 → k+2</td><td>Targets refresh; critic weights can still lag</td></tr></tbody></table></div>
+```
+
+
+### 5.4 GAE's Natural Tolerance to Critic Errors
+
+Generalized Advantage Estimation provides another reason why a somewhat stale critic does not necessarily cause severe problems.
+
+[GAE](#ref-gae) is defined as
+
+$$
+\hat A_t^{\mathrm{GAE}}
+=
+\sum_{k=0}^{T-t-1}
+(\gamma\lambda)^k
+\delta_{t+k},
+$$
+
+where
+
+$$
+\delta_t=r_t+\gamma V(s_{t+1})-V(s_t).
+$$
+
+Consider the special case $\lambda=1$. The value terms telescope:
+
+$$
+\hat A_t
+=
+\sum_{k=0}^{T-t-1}\gamma^k r_{t+k}
++
+\gamma^{T-t}V(s_T)
+-
+V(s_t).
+$$
+
+For a complete episode ending in a genuine terminal state with zero terminal value, this becomes
+
+$$
+\hat A_t=G_t-V(s_t).
+$$
+
+The intermediate value estimates have disappeared.
+
+The remaining value function acts as a state-dependent baseline. Under on-policy sampling, subtracting an action-independent baseline does not change the expected vanilla policy gradient:
+
+$$
+\mathbb{E}_{a\sim\pi(\cdot|s)}
+\left[
+\nabla_\theta\log\pi_\theta(a|s)V(s)
+\right]
+=0.
+$$
+
+Therefore, even an imperfect critic can be used as a baseline without necessarily biasing the expected vanilla policy gradient.
+
+However, there are important qualifications.
+
+For $\lambda<1$, bootstrapped value errors no longer completely cancel. Truncated trajectories may also retain an inaccurate bootstrap term. Finally, [PPO](#ref-ppo) clipping depends on the sign and magnitude of the estimated advantage, so baseline invariance does not imply that an imperfect critic has no impact on the clipped PPO objective.
+
+| GAE configuration | Characteristics |
+|---|---|
+| $\lambda=0$ | One-step TD; strongly dependent on value accuracy |
+| $0<\lambda<1$ | Trade-off between bootstrapping bias and return variance |
+| $\lambda=1$ | Monte Carlo-style estimation; no intermediate bootstrap dependence for complete episodes |
+
+GAE is therefore not an off-policy correction method, but its multi-step structure can provide some tolerance to critic errors.
+
+### 5.5 Temporal Correction Comes with Its Own Costs
+
+A natural response to policy mismatch is to introduce importance sampling along the entire trajectory.
+
+For example, a trajectory-level likelihood ratio may contain a product of the form
+
+$$
+W_{t:t+H}
+=
+\prod_{k=t}^{t+H}
+\frac{\pi(a_k|s_k)}
+{\mu(a_k|s_k)}.
+$$
+
+Even if individual ratios are close to one, their product can become highly variable over long horizons.
+
+[V-trace](#ref-impala) controls this problem by truncating the trace coefficients. With $\bar c=1$,
+
+$$
+c_t
+=
+\min\left(
+1,
+\frac{\pi(a_t|s_t)}
+{\mu(a_t|s_t)}
+\right).
+$$
+
+The cumulative coefficient over a horizon of length $H$ is
+
+$$
+C_H=\prod_{i=1}^{H}c_{t+i}.
+$$
+
+If every coefficient were equal to 0.98, the remaining contribution after 50 steps would be approximately 0.364. With a coefficient of 0.95, it would be approximately 0.077.
+
+This additional decay is separate from the discount factor and the [GAE](#ref-gae) trace parameter.
+
+**Figure 9. Temporal Importance Weight Decay**
+
+```{=html}
+<div class="rl-demo" data-figure="9"><p>The curves show mathematical trace weights under constant coefficients.</p></div>
+```
+
+
+This leads to an important question: could temporal correction reduce the usefulness of long-horizon learning signals while correcting off-policy estimation bias?
+
+The answer is not necessarily yes. A well-trained critic can propagate long-term information through bootstrapping even when individual multi-step residual contributions are attenuated. V-trace can also improve value estimation sufficiently to compensate for the shorter effective trace.
+
+Nevertheless, the attenuation is mathematically real, and its practical impact deserves empirical investigation.
+
+The relevant comparison is not simply corrected versus uncorrected estimates. It is the overall bias-variance trade-off of the resulting learning process.
+
+
+## 6. Empirical Evidence: Does V-trace Actually Improve PPO?
+
+At this point I'm comfortable using the old policy’s advantage in [PPO](#ref-ppo)'s local surrogate. I'd still like to know whether I could train a better agent by correcting the continuation of each trajectory.
+
+For that, I want a comparison where the estimator changes and the rest of training stays as close as possible.
+
+### 6.1 A Direct Comparison Between GAE and V-trace
+
+I started with [Andrychowicz et al.’s on-policy study](#ref-estimators), which compares advantage estimators under the same experimental setup.
+
+Rather than introducing another RL algorithm, the authors systematically investigated more than 50 algorithmic and implementation choices across five continuous control environments, training more than 250,000 agents in total.
+
+Among the design choices they examined were three different advantage estimation methods:
+
+| Estimator | Multi-step mechanism | Explicit off-policy correction |
+|---|---|---|
+| N-step return | Fixed temporal horizon | No |
+| [GAE](#ref-gae) | Exponentially weighted TD residuals | No |
+| [V-trace](#ref-impala) | Importance-weighted multi-step estimation | Yes |
+
+The study did not find a significant performance difference between GAE and V-trace under its experimental conditions. Both generally performed better than the fixed N-step alternatives.
+
+The authors ultimately recommended GAE as a practical default.
+
+My takeaway from this comparison is fairly narrow. For the on-policy control setups the authors tested, I see little reason to switch from GAE to V-trace on the strength of these results alone.
+
+However, the scope of this conclusion is important. The study did not systematically introduce increasingly stale asynchronous rollout data. Its results cannot establish that V-trace is unnecessary when behavior policies are substantially different from the optimization reference.
+
+**Figure 10. Empirical Comparison of Advantage Estimators**
+
+![95th-percentile performance by advantage estimator and hyperparameters across five on-policy control tasks.](estimator-comparison.png)
+
+From [Andrychowicz et al.](#ref-estimators), Figure 40. The GAE and V-trace groups compare estimator settings within the study’s on-policy training regime.
+
+
+Another interesting finding from the same paper is that recomputing advantages at the beginning of each optimization epoch generally improves performance compared with keeping them fixed throughout the entire [PPO](#ref-ppo) iteration.
+
+This suggests that improving the critic's estimates during optimization can be useful even without explicit off-policy correction.
+
+These two observations should not be conflated.
+
+| Method | What it changes |
+|---|---|
+| Fixed GAE | Uses advantages estimated before optimization |
+| Recomputed GAE | Uses the updated critic to refresh advantage estimates |
+| V-trace | Explicitly accounts for behavior-target policy mismatch in multi-step estimation |
+
+Recomputing GAE addresses the accuracy of the value estimates used in the calculation. It does not, by itself, correct the distribution of future actions in a stale trajectory.
+
+### 6.2 GePPO: Extending PPO to Historical Experience Reuse
+
+A more directly relevant algorithm is [GePPO](#ref-geppo), published at NeurIPS 2021.
+
+GePPO extends the policy improvement framework of [PPO](#ref-ppo) to allow the use of experience generated by multiple recent policies.
+
+Instead of restricting training to
+
+$$
+\mathcal D_k\sim\pi_k,
+$$
+
+it constructs a training objective using data from a mixture of policies:
+
+$$
+\pi_k,\pi_{k-1},\ldots,\pi_{k-M+1}.
+$$
+
+This is important because the original PPO surrogate assumes that its data comes from the policy around which the local improvement objective is constructed.
+
+GePPO generalizes the proximal constraint so that the new policy remains close to the current policy even when the sampled experience comes from several different historical policies.
+
+For a sample collected under policy $\pi_{k-i}$, its probability ratio is
+
+$$
+r_{k,i}(\pi)
+=
+\frac{\pi(a|s)}
+{\pi_{k-i}(a|s)}.
+$$
+
+Unlike standard PPO, the clipping interval is centered around
+
+$$
+r_{k,i}(\pi_k)
+=
+\frac{\pi_k(a|s)}
+{\pi_{k-i}(a|s)},
+$$
+
+rather than always being centered around one.
+
+The generalized surrogate can be written as
+
+$$
+L_k^{\mathrm{GePPO}}(\pi)
+=
+\mathbb{E}_{i\sim\nu}
+\mathbb{E}_{(s,a)\sim\pi_{k-i}}
+\left[
+\min
+\left(
+r_{k,i}(\pi)\hat A^{\pi_k},
+\operatorname{clip}
+\left(
+r_{k,i}(\pi),
+r_{k,i}(\pi_k)-\epsilon,
+r_{k,i}(\pi_k)+\epsilon
+\right)
+\hat A^{\pi_k}
+\right)
+\right].
+$$
+
+Here, $\nu$ defines the mixture weights assigned to the different historical policies.
+
+This is conceptually different from simply applying standard PPO to a replay buffer.
+
+The center of the clipping interval explicitly accounts for the distance between the current reference policy and the policy that generated the sample.
+
+GePPO also introduces an off-policy advantage estimator inspired by [V-trace](#ref-impala).
+
+In unified notation, the corrected estimator can be written as
+
+$$
+\hat A_t
+=
+\sum_{j=0}^{K-1}
+(\gamma\lambda)^j
+\left(
+\prod_{i=1}^{j}c_{t+i}
+\right)
+\delta_{t+j},
+$$
+
+where
+
+$$
+c_t
+=
+\min\left(
+1,
+\frac{\pi_k(a_t|s_t)}
+{\pi_b(a_t|s_t)}
+\right).
+$$
+
+Equivalently, its recursive form is
+
+$$
+\hat A_t
+=
+\delta_t+
+\gamma\lambda c_{t+1}\hat A_{t+1}.
+$$
+
+Notice that the importance coefficient starts at $t+1$, not $t$.
+
+When estimating an action-conditioned advantage, the current action $a_t$ has already been specified. The continuation of the trajectory is what needs to be corrected to reflect the target policy. The current action's sampling probability is handled separately by the actor objective.
+
+Keep an eye on where that first coefficient lands. It matters again in [IMPACT](#ref-impact).
+
+**Figure 11. Standard GAE vs. Off-policy Corrected GAE**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Estimator</th><th>Current TD residual</th><th>Next residual</th><th>Two steps ahead</th></tr></thead><tbody><tr><td>GAE</td><td>δₜ</td><td>γλ δₜ₊₁</td><td>(γλ)² δₜ₊₂</td></tr><tr><td>Corrected GAE</td><td>δₜ</td><td>γλ cₜ₊₁ δₜ₊₁</td><td>(γλ)² cₜ₊₁ cₜ₊₂ δₜ₊₂</td></tr></tbody></table></div>
+```
+
+The actor objective handles sampling of the current action separately.
+
+
+### 6.3 How Stale Was the Data in GePPO?
+
+Before treating [GePPO](#ref-geppo) as evidence about asynchronous training, I wanted to put a number on the age of its samples. How many optimizer steps could separate the oldest batch from the learner?
+
+In the reported configuration discussed here, the training objective uses experience from up to four recent policy versions, corresponding to a maximum historical lag of three complete policy iterations at the beginning of an update.
+
+GePPO collects 1,024 fresh samples per iteration in this configuration. Its nominal clipping parameter is 0.1, compared with 0.2 for the [PPO](#ref-ppo) baseline. Each iteration contains ten optimization epochs with 32 minibatches per epoch.
+
+This corresponds to
+
+$$
+10\times32=320
+$$
+
+gradient update steps per iteration.
+
+Consequently, a lag of three policy iterations corresponds to approximately
+
+$$
+3\times320=960
+$$
+
+actor optimizer steps before optimization on the current iteration begins.
+
+This number should not be interpreted as an empirical measurement of policy divergence. The actual difference between the behavior and current policies depends on learning rate, gradient magnitude, optimizer dynamics, clipping, and other stabilization mechanisms.
+
+GePPO also reduces the nominal clipping parameter and uses an adaptive learning rate to control policy movement. These mechanisms can substantially change the amount of policy drift associated with a given number of optimizer steps.
+
+### 6.4 Are Historical PPO Experiments Representative of Modern Robotics RL?
+
+This raises another question.
+
+The 320 gradient updates per iteration used in [GePPO](#ref-geppo) are considerably more than those found in many modern large-scale robotics [PPO](#ref-ppo) implementations.
+
+For example, a representative [Legged Gym](#ref-legged-gym) configuration uses thousands of parallel environments, four minibatches per epoch, and five optimization epochs.
+
+| Training configuration | Historical MuJoCo PPO example | Large-scale robotics PPO example |
+|---|---:|---:|
+| Number of samples per rollout iteration | 2,048 | 98,304 |
+| Minibatches per epoch | 32 | 4 |
+| Optimization epochs | 10 | 5 |
+| Gradient steps per iteration | 320 | 20 |
+| Minibatch size | 64 | 24,576 |
+
+The robotics configuration is an illustrative example rather than an industry-wide standard.
+
+Nevertheless, it reflects a substantial difference in training paradigms.
+
+Historical CPU-oriented continuous control experiments often relied on relatively small batches and a large number of optimizer updates. Modern GPU-based robotics training frequently uses massively parallel simulation and much larger minibatches.
+
+If both systems report a policy version lag of three iterations, their optimizer histories can be very different:
+
+$$
+\begin{aligned}
+\text{Historical configuration:}&\quad 960\text{ steps},\\
+\text{Robotics configuration:}&\quad 60\text{ steps}.
+\end{aligned}
+$$
+
+This difference motivates an important distinction.
+
+**Policy version lag is a system-level measure of staleness. It is not a direct measure of distribution mismatch.**
+
+Similarly, optimizer step lag is a measure of optimization history, not of how far the policy has actually moved.
+
+A more informative characterization should include quantities such as
+
+$$
+D_{\mathrm{KL}}(\pi_b\Vert\pi_p),
+$$
+
+measured over a specified state distribution, and the distribution of sampled-action importance ratios
+
+$$
+w_t=
+\frac{\pi_p(a_t|s_t)}
+{\pi_b(a_t|s_t)}.
+$$
+
+We can also examine effective sample size:
+
+$$
+\mathrm{ESS}
+=
+\frac{\left(\sum_i w_i\right)^2}
+{\sum_i w_i^2}.
+$$
+
+The normalized quantity $\mathrm{ESS}/N$ provides a useful diagnostic of importance-weight concentration.
+
+For temporal correction, we additionally care about the accumulated trace coefficients over the relevant horizons.
+
+**Figure 12. Historical vs. Modern PPO Training Configurations**
+
+```{=html}
+<div class="pair"><b>Updates per iteration</b><span>PPO baseline · 320</span><meter min="0" max="320" value="320"></meter><span>Legged Gym · 20</span><meter min="0" max="320" value="20"></meter></div><div class="pair"><b>Samples per minibatch</b><span>PPO baseline · 64</span><meter min="0" max="24576" value="64"></meter><span>Legged Gym · 24,576</span><meter min="0" max="24576" value="24576"></meter></div><div class="pair"><b>Updates over three iterations</b><span>PPO baseline · 960</span><meter min="0" max="960" value="960"></meter><span>Legged Gym · 60</span><meter min="0" max="960" value="60"></meter></div>
+```
+
+Each pair has its own linear scale. The baseline uses 2,048 samples and ten epochs. The [Legged Gym base configuration](#ref-legged-code) uses 4,096 environments, 24 steps each, five epochs and four minibatches. The bars count updates and samples; policy divergence requires a separate measurement.
+
+
+The reason this matters for [V-trace](#ref-impala) is straightforward. If behavior-target distribution mismatch remains small, the benefit of temporal correction may also be small. Conversely, if the policy has changed substantially, even a relatively short version lag can create significant estimation errors.
+
+If all I have is an iteration count, I still don't know how much the action probabilities moved.
+
+### 6.5 What Does the Existing Evidence Actually Establish?
+
+[GePPO](#ref-geppo) reports improvements in sample efficiency relative to standard [PPO](#ref-ppo) and an adaptive-learning-rate PPO baseline.
+
+These results provide evidence that the overall sample-reuse framework can be effective.
+
+However, the paper does not isolate the contribution of [V-trace](#ref-impala)-style advantage estimation from the other algorithmic changes.
+
+In particular, the experiments do not directly establish how much performance would change if GePPO retained standard [GAE](#ref-gae) while keeping its generalized actor objective, historical data reuse, and adaptive learning-rate mechanism unchanged.
+
+| Research question | Evidence from the studies discussed |
+|---|---|
+| Can GAE and V-trace achieve comparable results in conventional on-policy RL? | Yes |
+| Can PPO benefit from historical experience reuse? | Yes, in GePPO's experiments |
+| Is temporal correction responsible for GePPO's improvement? | Not independently established |
+| Does V-trace become more useful as actual KL divergence increases? | Not systematically isolated |
+| Does temporal correction harm long-horizon credit assignment? | Theoretical concern; practical impact remains unclear |
+
+The distinction between algorithm-level performance and component-level evidence is important.
+
+A paper demonstrating that an algorithm containing V-trace works well does not necessarily demonstrate that V-trace is essential to that algorithm.
+
+
+## 7. IMPACT: An Earlier Attempt to Combine PPO and IMPALA
+
+[IMPACT](#ref-impact) caught my attention because the third policy I associate with [Decoupled PPO](#ref-decoupled-ppo) already shows up here, in a paper from 2020. Looking at the denominator makes the difference between the two methods easier to see.
+
+Luo et al. introduced [IMPACT](#ref-impact) at ICLR 2020.
+
+[IMPALA](#ref-impala) provides high sample throughput through asynchronous execution, but does not naturally offer the same degree of controlled experience reuse as [PPO](#ref-ppo).
+
+PPO provides efficient multi-epoch optimization, but its original proximal objective is tied to the policy that generated the experience.
+
+IMPACT attempts to combine these advantages.
+
+It extends IMPALA with three major mechanisms:
+
+- An independent target policy.
+- A circular buffer for controlled experience reuse.
+- A modified importance ratio that stabilizes optimization under stale data.
+
+### 7.1 Introducing a Third Policy
+
+[IMPACT](#ref-impact) distinguishes three policy networks.
+
+| Policy | Notation | Role |
+|---|---|---|
+| Worker policy | $\pi_b$ | Generates experience |
+| Target policy | $\pi_p$ | Provides a relatively stable optimization reference |
+| Master policy | $\pi_\theta$ | Receives gradient updates |
+
+In standard [PPO](#ref-ppo), the behavior policy serves both as the sampling reference and as the proximal reference.
+
+In IMPACT, these roles are separated.
+
+Workers can operate using different versions of the behavior policy, while the learner uses a target network that is updated on a separate schedule.
+
+This is an important historical observation. The idea of introducing a third policy into PPO-style asynchronous optimization predates the OpenAI [Decoupled PPO](#ref-decoupled-ppo) paper.
+
+**Figure 13. IMPACT Architecture**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Flow</th><th>Origin</th><th>Destination</th></tr></thead><tbody><tr><td>Experience + behavior log probabilities</td><td>Workers V7 / V8 / V9</td><td>Queue → circular buffer → learner</td></tr><tr><td>Weight broadcast</td><td>Learner</td><td>Workers, on broadcast schedule</td></tr><tr><td>Target refresh</td><td>Learner</td><td>Independent target → actor objective</td></tr></tbody></table></div>
+```
+
+
+### 7.2 Why Standard PPO Clipping Becomes Problematic
+
+Suppose different workers generate data using different versions of the behavior policy.
+
+A straightforward application of standard [PPO](#ref-ppo) uses
+
+$$
+R_{\mathrm{worker}}
+=
+\frac{\pi_\theta(a|s)}
+{\pi_b(a|s)}.
+$$
+
+But the proximal reference is now different for different samples.
+
+More importantly, a considerable amount of policy movement may have occurred before a sample reaches the learner.
+
+As a result, its probability ratio may already lie outside the clipping interval before optimization on that sample has even started.
+
+This means that historical policy drift can consume part, or even all, of the useful clipping range.
+
+Consider an alternative:
+
+$$
+R_{\mathrm{target}}
+=
+\frac{\pi_\theta(a|s)}
+{\pi_p(a|s)}.
+$$
+
+Using an independent target policy makes the optimization reference more consistent. However, $\pi_p$ is not necessarily the policy that generated the sampled action.
+
+Consequently, treating this ratio as if it were an ordinary importance sampling weight can introduce substantial bias.
+
+It can also produce very large ratios when the target policy assigns much lower probability to the sampled action than the worker policy.
+
+[IMPACT](#ref-impact) proposes a compromise between these alternatives.
+
+### 7.3 Maximal Target-Worker Clipping
+
+[IMPACT](#ref-impact) constructs the following modified ratio:
+
+$$
+R_{\mathrm{IMPACT}}
+=
+\frac{\pi_\theta}{\pi_b}
+\min\left(
+\frac{\pi_b}{\pi_p},\rho
+\right),
+$$
+
+where all policy probabilities refer to the same state-action pair, and $\rho$ controls the truncation.
+
+Rearranging the expression gives
+
+$$
+\boxed{
+R_{\mathrm{IMPACT}}
+=
+\frac{\pi_\theta}
+{\max(\pi_p,\pi_b/\rho)}
+}.
+$$
+
+I read the maximum in the denominator as a floor. The numerical example makes it easier to see when that floor matters.
+
+When the target policy probability is sufficiently large, it serves as the denominator.
+
+When the target policy probability becomes too small relative to the worker probability, the denominator is floored at $\pi_b/\rho$.
+
+For example, consider
+
+$$
+\pi_b(a|s)=0.5,\qquad
+\pi_p(a|s)=0.01,\qquad
+\pi_\theta(a|s)=0.02.
+$$
+
+The two naive ratios are
+
+$$
+R_{\mathrm{worker}}=0.04
+$$
+
+and
+
+$$
+R_{\mathrm{target}}=2.
+$$
+
+With $\rho=2$, IMPACT instead produces
+
+$$
+R_{\mathrm{IMPACT}}
+=
+\frac{0.02}{\max(0.01,0.25)}
+=
+0.08.
+$$
+
+The worker-based denominator floor prevents the target probability from causing an extreme amplification of the ratio.
+
+More generally,
+
+$$
+R_{\mathrm{IMPACT}}
+\leq
+\rho\frac{\pi_\theta}{\pi_b}.
+$$
+
+This does not imply that the final ratio is always smaller than $\rho$. It means that the modified ratio cannot exceed the original importance ratio by more than a factor of $\rho$.
+
+**Figure 14. IMPACT Denominator Selection**
+
+```{=html}
+<div class="rl-demo" data-figure="14"><p>Discrete sampled-action probabilities. For continuous actions the ratios use densities.</p></div>
+```
+
+
+IMPACT additionally employs a [PPO](#ref-ppo)-style clipped surrogate in its reported training implementation.
+
+Define
+
+$$
+F_\epsilon(R,A)
+=
+\min
+\left(
+RA,
+\operatorname{clip}(R,1-\epsilon,1+\epsilon)A
+\right).
+$$
+
+The corresponding actor surrogate can be represented as
+
+$$
+L^{\mathrm{IMPACT}}
+=
+\mathbb{E}_{\pi_b}
+\left[
+F_\epsilon(R_{\mathrm{IMPACT}},\hat A)
+\right].
+$$
+
+The original method also uses KL-based regularization in its training configuration.
+
+The important distinction is that target-worker clipping and PPO clipping perform different functions.
+
+Target-worker clipping modifies the importance ratio before the proximal objective is evaluated. PPO clipping limits the optimization incentive associated with that modified ratio.
+
+Neither mechanism should be confused with a hard guarantee on policy divergence.
+
+### 7.4 V-trace GAE in IMPACT
+
+Because [IMPACT](#ref-impact) is built on the asynchronous Actor-Critic framework, it also incorporates temporal off-policy value estimation.
+
+A [V-trace](#ref-impala)-style [GAE](#ref-gae) expression can be represented as
+
+$$
+\hat A_t
+=
+\sum_{k=t}^{t+n-1}
+(\gamma\lambda)^{k-t}
+\left(
+\prod_{j=t}^{k-1}c_j
+\right)
+\rho_k^V\delta_k.
+$$
+
+In the paper’s V-trace GAE expression, the trace coefficient uses the target-to-worker policy ratio. The formula below assumes a nonterminal segment with the usual end-of-segment bootstrap. Here, $\rho_k^V$ and $c_j$ are truncated importance ratios, and the superscript $V$ distinguishes the value-correction coefficient from the actor ratio truncation parameter.
+
+Its corresponding recursive form is
+
+$$
+\hat A_t
+=
+\rho_t^V\delta_t
++
+\gamma\lambda c_t\hat A_{t+1}.
+$$
+
+An interesting comparison is the [GePPO](#ref-geppo) estimator discussed earlier:
+
+$$
+\hat A_t^{\mathrm{GePPO}}
+=
+\delta_t+
+\gamma\lambda c_{t+1}
+\hat A_{t+1}^{\mathrm{GePPO}}.
+$$
+
+The position of the first correction coefficient is different.
+
+A state-value target must account for the distribution of the current action because the value function averages over that action.
+
+An action-conditioned advantage estimate, on the other hand, conditions on the current action and primarily requires correction of the subsequent policy-dependent continuation.
+
+This creates a useful question when interpreting algorithms that use a V-trace-style quantity directly in the actor objective: how exactly is the importance weight divided between the advantage estimator and the actor surrogate?
+
+An apparent duplication of importance ratios is not automatically proof that an estimator is incorrect. The answer depends on the definition of the quantity being estimated, the truncation scheme, and the full policy-gradient expression.
+
+Nevertheless, these distinctions matter. Two methods described as using V-trace GAE may not implement mathematically identical advantage estimators.
+
+### 7.5 Circular Buffer and Controlled Experience Reuse
+
+[IMPACT](#ref-impact)'s contributions are not limited to the actor objective.
+
+It also introduces a circular buffer that allows training batches to be reused a controlled number of times.
+
+The buffer has two main parameters:
+
+- $N$: the number of resident batches.
+- $K$: the number of training passes allowed for each batch.
+
+Instead of requiring a global synchronization barrier between rollout collection and optimization, the learner continuously processes resident batches. A batch is removed after its reuse budget has been exhausted, making space for fresh experience.
+
+This preserves an important advantage of [PPO](#ref-ppo): multiple learning passes over the same data.
+
+At the same time, it allows rollout collection and model training to overlap.
+
+**Figure 15. IMPACT Circular Buffer**
+
+```{=html}
+<div class="rl-demo" data-figure="15"><p>Four illustrative buffer slots, two uses per batch. Fresh batches are available when a slot is exhausted.</p><noscript><p>Initial buffer: batches 1–4 have zero uses. After one rotation all four have one use. After the next rotation they are eligible for replacement.</p></noscript></div>
+```
+
+
+A fixed replay budget should not be confused with a bound on policy staleness.
+
+A batch can already be stale when it enters the buffer because of slow workers, communication delays, or queue backlog. It can become even more stale while waiting to be reused.
+
+The number of replay passes, queue capacity, worker synchronization frequency, and actual policy divergence therefore need to be considered separately.
+
+Another practical mechanism described in IMPACT is caching target-policy outputs associated with stored experience. Such caching can reduce repeated computation during experience reuse.
+
+However, cached quantities must be interpreted relative to the target-policy version under which they were computed. If the global target network changes, a cached probability is not automatically a probability under that new network.
+
+### 7.6 Empirical Findings and Ablation Studies
+
+One of the strengths of [IMPACT](#ref-impact) is that it evaluates several algorithmic components rather than presenting only a comparison against unrelated baselines.
+
+The authors compare different choices of the actor probability ratio, including worker-based, target-based, and maximal target-worker ratios.
+
+These experiments support the value of combining a stable target reference with protection against problematic target-worker probability discrepancies.
+
+The paper also investigates target-network synchronization frequency and the number of times experience is reused.
+
+Its reported continuous control configurations use substantially larger training batches than the historical MuJoCo [PPO](#ref-ppo) configuration discussed in Section 6. They also permit relatively extensive reuse of collected experience.
+
+This makes IMPACT particularly interesting from a modern systems perspective. Its training architecture is closer to large-batch distributed learning than many earlier small-batch PPO studies.
+
+Another valuable experiment incrementally introduces PPO-style optimization, circular experience reuse, and the proposed target-worker correction into the asynchronous Actor-Critic framework.
+
+This demonstrates that merely adding a PPO objective to [IMPALA](#ref-impala) is not equivalent to designing a stable asynchronous PPO system.
+
+**Figure 16. IMPACT Component Ablation**
+
+![Actor-ratio and target-refresh ablations.](impact-ratios.png)
+
+![Mean episode reward against elapsed seconds as PPO, replay, and target-worker clipping are added.](impact-components.png)
+
+From [Luo et al.](#ref-impact), Figures 3 and 9. The continuous-control settings below are from Appendix B, Table 2. Section 4.1 describes the target-refresh benchmark separately.
+
+| Training batch | Buffer slots | Uses per batch | Target refresh benchmark | Learning rate | PPO clip |
+|---:|---:|---:|---|---:|---:|
+| 32,768 | 16 | 20 | Every $N K$ learner steps in the frequency study | 0.0003 | 0.4 |
+
+
+However, there is still an important limitation relative to our central question.
+
+IMPACT evaluates the effects of different actor-ratio constructions, buffer configurations, and target update mechanisms, but does not appear to provide a dedicated controlled comparison between standard [GAE](#ref-gae) and its V-trace-style estimator under otherwise identical training conditions.
+
+Consequently, it provides valuable evidence for asynchronous policy optimization and controlled experience reuse, but does not independently establish the necessity of temporal correction.
+
+
+## 8. Decoupled PPO: Separating Importance Sampling from Proximal Constraints
+
+What I like about [Decoupled PPO](#ref-decoupled-ppo) is that it gives me two separate questions to ask about a sample. Who generated this action? And which policy do I want this update to stay close to? In ordinary [PPO](#ref-ppo) I can point to the same snapshot twice.
+
+Hilton, Cobbe, and Schulman introduced [Decoupled PPO](#ref-decoupled-ppo) to separate the two roles traditionally assigned to PPO’s old policy.
+
+The paper got to this idea by asking what should happen when the batch size changes. That’s worth remembering if, like me, you came to it through policy lag.
+
+### 8.1 The Original Motivation: Batch Size Invariance
+
+In many optimization settings, changing the batch size can be compensated for, at least approximately and within an appropriate regime, by changing other hyperparameters.
+
+Policy optimization introduces an additional complication.
+
+In standard [PPO](#ref-ppo), the policy used to generate a rollout batch also determines the proximal reference. Changing how frequently experience is collected can therefore change both the sampling distribution and the time scale over which policy updates are constrained.
+
+The authors identify this coupling as an obstacle to making policy optimization dynamics more invariant to changes in batch size.
+
+Their key observation is that the old policy serves two logically distinct roles:
+
+1. The **behavior policy** describes where the training samples came from.
+2. The **proximal policy** determines the reference around which policy optimization is constrained.
+
+These roles do not need to be assigned to the same policy network.
+
+**Figure 17. What Decoupled PPO Actually Decouples**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Actor objective</th><th>Sampling denominator</th><th>Clipping reference</th></tr></thead><tbody><tr><td>PPO</td><td>Behavior</td><td>Same behavior snapshot</td></tr><tr><td>Decoupled PPO</td><td>Behavior</td><td>Independent proximal policy</td></tr></tbody></table></div>
+```
+
+
+### 8.2 Decoupling the Two Ratios
+
+Define the behavior-to-proximal importance weight
+
+$$
+w_t=
+\frac{\pi_p(a_t|s_t)}
+{\pi_b(a_t|s_t)}
+$$
+
+and the proximal-to-current optimization ratio
+
+$$
+r_t=
+\frac{\pi_\theta(a_t|s_t)}
+{\pi_p(a_t|s_t)}.
+$$
+
+The [Decoupled PPO](#ref-decoupled-ppo) objective is
+
+$$
+\boxed{
+L^{\mathrm{DPPO}}
+=
+\mathbb{E}_{\pi_b}
+\left[
+w_t
+\min
+\left(
+r_t\hat A_t,
+\operatorname{clip}
+(r_t,1-\epsilon,1+\epsilon)\hat A_t
+\right)
+\right]
+}.
+$$
+
+The importance weight is outside the clipping operation.
+
+This is the fundamental mathematical distinction.
+
+The behavior policy still determines the correction associated with the sampling distribution, while the proximal policy independently determines whether the current policy has moved too far.
+
+When clipping is inactive,
+
+$$
+w_t r_t
+=
+\frac{\pi_p}{\pi_b}
+\frac{\pi_\theta}{\pi_p}
+=
+\frac{\pi_\theta}{\pi_b}.
+$$
+
+Thus, the unclipped objective retains the original action-level importance sampling ratio.
+
+At the same time, the clipping decision depends only on
+
+$$
+\frac{\pi_\theta}{\pi_p}.
+$$
+
+Historical drift between the behavior and proximal policies no longer directly consumes the clipping range.
+
+This property makes the method relevant to asynchronous training even though asynchronous execution was not the original research motivation.
+
+### 8.3 How Should the Proximal Policy Be Updated?
+
+Once the proximal policy is separated from the behavior policy, its update schedule becomes an independent design choice.
+
+One possibility is to maintain a frozen snapshot and periodically replace it with the current policy.
+
+Another is the exponentially weighted moving average strategy explored in the original paper:
+
+$$
+\theta_{p,k+1}
+=
+\beta\theta_{p,k}
++
+(1-\beta)\theta_k.
+$$
+
+The proximal policy then becomes
+
+$$
+\pi_p=\pi_{\theta_p}.
+$$
+
+An EWMA allows the optimization reference to evolve over an independently controlled time scale.
+
+Instead of necessarily resetting the proximal reference at every rollout boundary, we can adjust how quickly it tracks the learner.
+
+The original paper analyzes how this time scale interacts with batch size and optimization dynamics.
+
+**Figure 18. Proximal Policy Update Strategies**
+
+```{=html}
+<div class="rl-demo" data-figure="18"><p>Illustrative scalar parameter paths. Parameter distance alone does not determine policy KL.</p></div>
+```
+
+
+### 8.4 What Happens to Advantage Estimation After Decoupling?
+
+There is an additional issue that becomes visible once we separate the behavior and proximal policies.
+
+Recall that standard [PPO](#ref-ppo) constructs a local improvement objective using the advantage function of its reference policy.
+
+In standard PPO, the identity
+
+$$
+\pi_b=\pi_p
+$$
+
+ensures that experience is generated by the same policy whose advantage is needed by the local surrogate.
+
+After decoupling,
+
+$$
+\pi_b\neq\pi_p.
+$$
+
+Suppose our intended objective is local improvement relative to the proximal policy.
+
+The performance difference lemma would then involve
+
+$$
+A^{\pi_p}(s,a).
+$$
+
+But if we estimate advantages directly from experience generated by the behavior policy using ordinary [GAE](#ref-gae), the resulting quantity may instead reflect
+
+$$
+A^{\pi_b}(s,a),
+$$
+
+or a mixture of behavior-policy continuation and an imperfect bootstrap value estimator.
+
+The explicit importance weight
+
+$$
+\frac{\pi_p(a_t|s_t)}
+{\pi_b(a_t|s_t)}
+$$
+
+corrects the distribution of the sampled action at a given state. It does not, by itself, transform the subsequent behavior-policy trajectory into a trajectory from the proximal policy.
+
+It also does not correct the state visitation distribution.
+
+This observation provides a motivation for investigating [Decoupled PPO](#ref-decoupled-ppo) together with off-policy advantage estimation.
+
+However, there is an important qualification. Decoupled PPO does not necessarily require the proximal policy to serve as the value-estimation reference. The proximal network may be interpreted primarily as an independent optimization anchor.
+
+Therefore, whether $A^{\pi_p}$ is the appropriate target depends on how the full optimization objective is formulated.
+
+The observation is not a proof that the original Decoupled PPO objective is invalid. Rather, it identifies an additional design choice that becomes important when using increasingly stale experience.
+
+**Figure 19. Advantage Reference After Decoupling**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Method</th><th>Data source</th><th>Proximal anchor</th><th>Advantage reference</th></tr></thead><tbody><tr><td>Standard PPO</td><td>Behavior</td><td>Behavior</td><td>Behavior</td></tr><tr><td>Decoupled PPO</td><td>Behavior</td><td>Proximal</td><td>Specified by the estimator</td></tr></tbody></table></div>
+```
+
+
+### 8.5 A Unified Mathematical Comparison: Standard PPO, IMPACT, and Decoupled PPO
+
+We can now express all three actor objectives using the same notation.
+
+Let
+
+$$
+w=\frac{\pi_p}{\pi_b},
+\qquad
+r=\frac{\pi_\theta}{\pi_p}.
+$$
+
+Here, $w$ represents the discrepancy between the behavior and proximal policies at a sampled action, while $r$ represents the discrepancy between the proximal and current policies.
+
+Define
+
+$$
+F_\epsilon(r,A)
+=
+\min\left(
+rA,
+\operatorname{clip}(r,1-\epsilon,1+\epsilon)A
+\right).
+$$
+
+The three actor surrogates can then be written as follows.
+
+| Algorithm | Unified actor surrogate |
+|---|---|
+| Standard [PPO](#ref-ppo)-style clipping against behavior | $F_\epsilon(wr,A)$ |
+| [IMPACT](#ref-impact) | $F_\epsilon(r\min(1,\rho w),A)$ |
+| [Decoupled PPO](#ref-decoupled-ppo) | $wF_\epsilon(r,A)$ |
+
+This compact representation exposes their main differences.
+
+Standard PPO places the entire behavior-to-current ratio inside the clipping operation.
+
+IMPACT modifies that ratio using an independent target reference and a truncation mechanism.
+
+Decoupled PPO places the historical importance weight outside the clipping operation, leaving the proximal-to-current ratio responsible for controlling the optimization update.
+
+For IMPACT, when
+
+$$
+w\geq\frac{1}{\rho},
+$$
+
+its modified ratio becomes simply
+
+$$
+R_{\mathrm{IMPACT}}=r.
+$$
+
+When
+
+$$
+w<\frac{1}{\rho},
+$$
+
+the modified ratio becomes
+
+$$
+R_{\mathrm{IMPACT}}=\rho wr.
+$$
+
+Thus, the behavior-policy ratio is canceled in one regime and retained in a truncated form in the other.
+
+Decoupled PPO, in contrast, explicitly retains the historical sampling weight in both regimes.
+
+For comparison purposes, standard PPO can be expressed relative to an arbitrary intermediate reference $\pi_p$. In its native formulation, no separate proximal network is required.
+
+### 8.6 Comparing the Gradient Dynamics
+
+Consider a sample with positive advantage,
+
+$$
+A=1,
+$$
+
+and suppose that
+
+$$
+w=1.5,\qquad r=1.1.
+$$
+
+Set
+
+$$
+\epsilon=0.2,\qquad\rho=2.
+$$
+
+For standard [PPO](#ref-ppo),
+
+$$
+wr=1.65,
+$$
+
+which exceeds the upper clipping threshold. The sample provides zero gradient through the clipped actor surrogate.
+
+For [IMPACT](#ref-impact),
+
+$$
+r\min(1,\rho w)=1.1,
+$$
+
+which remains within the clipping interval.
+
+For [Decoupled PPO](#ref-decoupled-ppo),
+
+$$
+r=1.1,
+$$
+
+so the sample also remains within the clipping interval, while its contribution is additionally scaled by $w=1.5$.
+
+The resulting direct gradient coefficients with respect to $\log\pi_\theta(a|s)$ are
+
+| Algorithm | Ratio controlling clipping | Gradient coefficient |
+|---|---:|---:|
+| Standard PPO | 1.65 | 0 |
+| IMPACT | 1.10 | 1.10 |
+| Decoupled PPO | 1.10 | 1.65 |
+
+Both IMPACT and Decoupled PPO prevent historical policy drift from immediately eliminating this sample's gradient.
+
+But they differ in how strongly the sample influences optimization.
+
+**Figure 20. Unified Actor Objective Comparison**
+
+```{=html}
+<div class="rl-demo" data-figure="20"><p>Direct actor contribution only. Entropy, value loss, KL penalties and shared-network gradients are excluded.</p></div>
+```
+
+
+These different gradient dynamics imply different bias-variance trade-offs.
+
+Decoupled PPO retains the original action-level importance ratio whenever clipping is inactive. This is mathematically appealing, but very large historical importance weights can create high-variance gradient contributions.
+
+IMPACT modifies the sampling ratio in a way that limits particular forms of ratio amplification. This may improve stability, but the modification also changes the underlying estimator.
+
+It is worth emphasizing that IMPACT's target-worker truncation does not impose a universal upper bound on the final importance ratio. Its guarantee concerns amplification relative to the original worker-based ratio.
+
+| Dimension | Standard PPO | IMPACT | Decoupled PPO |
+|---|---|---|---|
+| Independent proximal policy | No | Yes | Yes |
+| Clipping reference | Behavior policy | Modified target reference | Proximal policy |
+| Historical importance weight | Inside clipping | Modified ratio | Outside clipping |
+| Premature clipping under stale data | Possible | Mitigated in appropriate regimes | Mitigated in appropriate regimes |
+| Temporal correction | Not intrinsic | Included in original framework | Not intrinsic |
+| Experience reuse architecture | Iteration-based | Circular buffer | Not prescribed |
+| Reference update mechanism | Rollout boundary | Periodic target updates | Independently controlled |
+
+This comparison is intentionally limited to the core actor objectives. Their complete algorithms differ in critic training, regularization, data reuse, synchronization, and other implementation choices.
+
+I find the decoupled surrogate easier to reason about. That preference tells me very little about which full training system will win on a given task.
+
+
+## 9. Is Decoupled PPO Really an Established RL Technique?
+
+When I first read the decoupled objective, my instinct was that this must already be how people run [PPO](#ref-ppo) with stale data. The two references made so much sense on paper. Then I tried to answer a different question: how much evidence is there that people actually use it this way in robotics?
+
+The original work was published at a major machine learning conference, provides a principled motivation, and demonstrates improvements in its experimental settings. Nevertheless, [Decoupled PPO](#ref-decoupled-ppo) does not appear to have achieved the same widespread adoption in traditional robotics RL as standard PPO.
+
+Even educational resources discussing it as a standalone algorithm are relatively limited compared with the extensive material available for PPO, SAC, and other mainstream RL algorithms.
+
+That gap is part of what sent me back to the earlier asynchronous RL papers.
+
+However, the availability of tutorials is not a reliable measure of algorithmic quality. A technically useful method can remain relatively specialized if its motivating problem is uncommon in mainstream training configurations.
+
+There are also several established alternatives for addressing asynchronous learning.
+
+| Approach | Main emphasis |
+|---|---|
+| [IMPALA](#ref-impala) | Distributed Actor-Critic learning and temporal off-policy correction |
+| [IMPACT](#ref-impact) | Asynchronous PPO-style optimization and controlled experience reuse |
+| [Sample Factory](#ref-sample-factory) | High-throughput asynchronous RL infrastructure |
+| APPO implementations | Practical asynchronous PPO variants |
+| [GePPO](#ref-geppo) | Generalized proximal optimization with historical samples |
+| Decoupled PPO | Independent sampling and proximal references |
+
+These approaches overlap, but they are not interchangeable.
+
+An asynchronous RL system can employ standard PPO-style clipping, V-trace Actor-Critic updates, an IMPACT-style objective, Decoupled PPO, or another importance-weighted policy-gradient estimator.
+
+Likewise, Decoupled PPO can be used in a synchronous system. Its original batch size invariance motivation does not require asynchronous execution.
+
+This distinction helps clarify the technical maturity question.
+
+When I say a method is “established,” I realize I might mean any of three things.
+
+- **Theoretical maturity:** whether the optimization principle is mathematically motivated.
+- **Empirical maturity:** whether the method has been extensively evaluated across relevant tasks and training regimes.
+- **Engineering adoption:** whether it is widely integrated into practical training systems.
+
+Decoupled PPO has a clear theoretical motivation and increasingly visible adoption in asynchronous LLM RL systems. However, the available evidence reviewed here is insufficient to characterize it as the standard solution for traditional continuous control or robotics RL.
+
+Its recent adoption also reflects the fact that large language model training has made the computational benefits of asynchronous execution particularly compelling.
+
+## 10. Modern Developments: Asynchronous RL in the LLM Era
+
+The older papers changed how I read the newer LLM systems work. When a system reports better throughput, the first thing I look for now is what happens to the age of the samples reaching the learner.
+
+The familiar trade-off is still there. Letting workers run ahead buys overlap, but it also gives their policy more time to fall behind.
+
+For large language models, generation can be expensive and highly variable in duration. In synchronous RL systems, the learner may need to wait for the longest sequences in a rollout batch to finish.
+
+This creates substantial opportunities for overlapping generation and training.
+
+At the same time, large policy networks make additional forward passes and frequent parameter synchronization considerably more expensive.
+
+These conditions have renewed interest in asynchronous policy optimization and motivated several extensions of earlier techniques.
+
+### 10.1 AReaL: Staleness-Aware Asynchronous Training
+
+[AReaL](#ref-areal), published at NeurIPS 2025, is a large-scale asynchronous RL system for language reasoning.
+
+Its architecture separates rollout generation from model training so that both can proceed continuously.
+
+Rather than waiting for every rollout in a batch to complete before beginning optimization, the learner processes available experience while rollout workers continue generating new sequences.
+
+AReaL explicitly recognizes that maximizing hardware utilization without controlling experience freshness can produce excessively stale training data.
+
+Its solution therefore combines two complementary mechanisms:
+
+1. System-level control of how stale experience is allowed to become.
+2. Algorithm-level modification of the policy optimization objective to better accommodate historical samples.
+
+[Decoupled PPO](#ref-decoupled-ppo) provides the foundation for the second mechanism.
+
+This combination is important. Even a better off-policy optimization objective does not eliminate the need to manage the data distribution entering the learner.
+
+When the behavior and learner policies become substantially different, importance weighting can become unreliable, relevant actions may be poorly represented in the collected data, and the state visitation distribution can change.
+
+AReaL provides a practical demonstration of the value of jointly designing asynchronous scheduling and policy optimization.
+
+The reported speedups are substantial in its language reasoning experiments, although the precise magnitude depends on the system configuration, model, workload, and paper revision.
+
+**Figure 21. Bounded Staleness in AReaL**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Illustrative learner clock</th><th>Training lane</th><th>Generation lane</th></tr></thead><tbody><tr><td>V7</td><td>Update on available experience</td><td>Rollout starts under V7</td></tr><tr><td>V8</td><td>Consume next batch</td><td>V7 experience is one version behind</td></tr><tr><td>V9</td><td>Advance after batch is ready</td><td>Admission of new work depends on freshness capacity</td></tr></tbody></table></div>
+```
+
+Illustrative two-version window. The scheduler limits new work using available capacity. [AReaL staleness manager](#ref-areal-code).
+
+
+The transferable lesson is not that every RL system should adopt AReaL's exact architecture. It is that policy staleness needs to be treated as a controlled system variable, rather than an unrestricted side effect of parallelism.
+
+### 10.2 A-3PO: Approximating the Proximal Policy
+
+Separating the proximal policy introduces an additional computational requirement.
+
+The learner needs probabilities under the behavior policy, the proximal policy, and the current policy.
+
+Behavior probabilities can often be recorded when experience is generated. Current probabilities are computed during the training forward pass.
+
+Obtaining proximal-policy probabilities may require another model evaluation.
+
+For relatively small policy networks, this additional computation may be manageable. For multi-billion-parameter language models, it can represent a significant overhead.
+
+[A-3PO](#ref-a3po), introduced in late 2025 and presented at the Reinforcement Learning Conference in 2026, investigates whether the proximal policy needs to be evaluated explicitly.
+
+The authors propose approximating proximal-policy log probabilities through a staleness-aware interpolation rather than performing an additional full forward pass.
+
+The conceptual motivation is that the proximal policy primarily provides an optimization anchor between the behavior and learner policies.
+
+If its probabilities can be approximated accurately enough for that purpose, the explicit forward pass may be unnecessary.
+
+The approximation raises several questions:
+
+- How accurately does interpolation represent actual policy evolution?
+- Does approximation error change whether a sample falls inside or outside the [PPO](#ref-ppo) clipping interval?
+- How sensitive is the method to nonlinear policy changes?
+- Is the computational saving significant relative to the total training cost?
+
+These questions are particularly relevant when considering applications beyond large language models.
+
+A mathematically exact proximal evaluation may be inexpensive enough for some policy networks that introducing an approximation offers little benefit.
+
+**Figure 22. Exact vs. Approximated Proximal Evaluation**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Step</th><th>Explicit proximal evaluation</th><th>A-3PO approximation</th></tr></thead><tbody><tr><td>During generation</td><td>Log behavior probability</td><td>Log behavior probability</td></tr><tr><td>During learning</td><td>Evaluate current model</td><td>Evaluate current model</td></tr><tr><td>Proximal anchor</td><td>Separate proximal forward pass</td><td>Estimate proximal log probability from lag and endpoint log probabilities</td></tr></tbody></table></div>
+```
+
+
+A-3PO illustrates a distinction that is sometimes overlooked: an algorithmic approximation may be motivated primarily by the cost of executing a theoretically preferable computation, rather than by a deficiency in the original optimization principle.
+
+### 10.3 Training–Inference Mismatch: Off-Policyness Without Version Lag
+
+Up to here I've mostly used a version number as shorthand for a policy. That shorthand breaks down if two engines load the same weights and assign different probabilities to the same token.
+
+Modern RL systems introduce another possibility.
+
+Even when the rollout engine and training engine load the same checkpoint, the two systems can produce different action probabilities because of numerical precision, kernel implementations, quantization, or other execution differences.
+
+That is,
+
+$$
+\pi_\theta^{\mathrm{rollout}}
+\neq
+\pi_\theta^{\mathrm{training}},
+$$
+
+even when both use the same nominal parameter vector $\theta$.
+
+This is sometimes referred to as rollout-training mismatch or training-inference mismatch.
+
+The issue is especially relevant in LLM systems because generation is frequently executed by an inference-optimized backend, while gradient computation uses a separate distributed training framework.
+
+[Yao et al.’s rollout–training mismatch study](#ref-mismatch) shows that this discrepancy can affect RL training even without deliberately stale model parameters.
+
+One proposed correction is truncated importance sampling.
+
+If the rollout probability is $\mu(a|s)$ and the corresponding training-engine probability is $\pi(a|s)$, an importance coefficient can be constructed as
+
+$$
+w_t=
+\frac{\pi(a_t|s_t)}
+{\mu(a_t|s_t)}.
+$$
+
+A truncated version is
+
+$$
+\tilde w_t=\min(\bar w,w_t).
+$$
+
+This can mitigate the effect of numerical distribution mismatch while limiting the influence of extreme ratios.
+
+The truncation again introduces a bias-variance trade-off.
+
+One useful way to understand this problem is to distinguish two sources of the observed log-probability discrepancy.
+
+Let $\theta_b$ be the parameters used by the rollout engine and $\theta$ be the current training parameters. Then
+
+$$
+\begin{aligned}
+&\log\pi_\theta^{\mathrm{train}}(a|s)
+-\log\pi_{\theta_b}^{\mathrm{rollout}}(a|s)\\
+&=
+\underbrace{
+\log\pi_\theta^{\mathrm{train}}(a|s)
+-\log\pi_{\theta_b}^{\mathrm{train}}(a|s)
+}_{\text{Parameter-version mismatch}}\\
+&\quad+
+\underbrace{
+\log\pi_{\theta_b}^{\mathrm{train}}(a|s)
+-\log\pi_{\theta_b}^{\mathrm{rollout}}(a|s)
+}_{\text{Execution-engine mismatch}}.
+\end{aligned}
+$$
+
+This decomposition is an exact algebraic identity, provided that the same state-action pair and compatible probability definitions are used.
+
+It shows that refreshing rollout weights can eliminate the first term without necessarily eliminating the second.
+
+Conversely, aligning the numerical behavior of the two execution engines does not resolve parameter-version staleness.
+
+**Figure 23. Two Independent Sources of Policy Mismatch**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Comparison</th><th>First evaluation</th><th>Second evaluation</th></tr></thead><tbody><tr><td>Execution engine</td><td>Rollout V7</td><td>Trainer V7</td></tr><tr><td>Parameter version</td><td>Trainer V7</td><td>Trainer V10</td></tr><tr><td>Total discrepancy</td><td>Rollout V7</td><td>Trainer V10</td></tr></tbody></table></div>
+```
+
+
+This distinction is applicable beyond language models whenever policy inference and training use different numerical execution paths.
+
+If I were diagnosing this, I'd compare log probabilities from both engines on the same checkpoint and token before tuning the weight-refresh interval.
+
+### 10.4 PipelineRL: Reducing Staleness at Its Source
+
+[PipelineRL](#ref-pipelinerl) takes a complementary approach to the same problem. The team also walks through its implementation in a [technical post](#ref-pipeline-blog).
+
+Rather than focusing primarily on correcting stale samples after they have been generated, it investigates how to make asynchronous experience fresher in the first place.
+
+The key mechanism is in-flight weight synchronization.
+
+Rollout generation and training proceed concurrently, and the inference engine can receive updated model parameters while sequence generation is still in progress.
+
+This reduces the need to wait for long trajectories to finish before making newer weights available to the rollout workers.
+
+It is a useful example of solving an algorithmic difficulty through system architecture.
+
+Instead of allowing policy mismatch to accumulate and then relying entirely on importance correction, the system reduces the mismatch at its source.
+
+However, updating policy weights within a trajectory has its own implications.
+
+A trajectory may now contain actions generated by several different policy versions:
+
+$$
+a_t\sim\mu_t(\cdot|s_t),
+$$
+
+where $\mu_t$ is allowed to vary with time.
+
+Its probability under the behavior process is therefore associated with a sequence of conditional policies:
+
+$$
+p_\mu(\tau)
+=
+p(s_0)
+\prod_{t=0}^{T-1}
+\mu_t(a_t|s_t)
+P(s_{t+1}|s_t,a_t).
+$$
+
+Under the usual support and environment assumptions, a corresponding trajectory likelihood ratio for a fixed target policy is
+
+$$
+W(\tau)
+=
+\prod_{t=0}^{T-1}
+\frac{\pi(a_t|s_t)}
+{\mu_t(a_t|s_t)}.
+$$
+
+Consequently, the entire trajectory does not necessarily have to be generated by a single stationary behavior policy for importance correction to be formulated.
+
+What matters is accurately identifying the actual conditional distribution that generated each action.
+
+In practice, recording the behavior log probability for each action becomes particularly important. A single policy-version identifier attached to an entire trajectory may no longer contain enough information.
+
+**Figure 24. In-flight Weight Synchronization**
+
+```{=html}
+<div class="rl-demo" data-figure="24"><p>Illustrative token boundaries. Within a single generation, synchronized weights can change the behavior distribution.</p><noscript><p>Learner: V0 → V1 → V2 → V3. A fixed rollout stays on V0. A refreshed rollout can use newer versions at eligible boundaries.</p></noscript></div>
+```
+
+
+The broader principle is that experience freshness is often more valuable than increasingly complicated corrections for very stale experience.
+
+This does not make off-policy correction unnecessary. It means system design and algorithm design should be considered together.
+
+### 10.5 LlamaRL: An Alternative Optimization Perspective
+
+[LlamaRL](#ref-llamarl) is another example of a large-scale asynchronous reinforcement learning system for language models.
+
+Its design includes an asynchronous importance-weighted policy optimization approach, referred to as AIPO, that offers a different perspective from [PPO](#ref-ppo)'s clipped surrogate.
+
+Instead of necessarily using a separate proximal policy and a directional PPO clipping operation, an importance-weighted policy-gradient formulation can directly control the influence of historical samples through truncated importance weights.
+
+At a conceptual level, such an update can be represented as
+
+$$
+g_t
+=
+\operatorname{stopgrad}(\tilde w_t\hat A_t)
+\nabla_\theta
+\log\pi_\theta(a_t|s_t).
+$$
+
+Wu et al. sum this contribution over generated tokens. In their notation the update is
+$$
+\sum_{t=1}^{T}\min\!\left(\rho,\frac{\pi_\theta(y_t\mid x,y_{<t})}{\mu(y_t\mid x,y_{<t})}\right)
+ A(x,y_{1:t})\,\nabla_\theta\log\pi_\theta(y_t\mid x,y_{<t}).
+$$
+The ratio and advantage multiply the score gradient. The authors also describe optional reference-policy KL regularization in the reward. Their 8B reasoning comparison uses a synchronous on-policy baseline with the same estimator and no sampling correction. [LlamaRL, Sections 6 and 8](#ref-llamarl).
+
+The distinction from PPO is important.
+
+PPO clipping suppresses gradient contributions when the policy has moved sufficiently far in the favorable direction for a particular sample.
+
+Truncated importance weighting limits the magnitude of the sampling correction. Depending on the exact formulation, it may continue to provide a nonzero policy gradient for samples that would have saturated under PPO clipping.
+
+This leads to a different optimization trade-off.
+
+The update can remain active on a greater fraction of stale samples, but stability must be controlled through the importance-weight truncation, learning rate, data freshness, or other regularization mechanisms.
+
+### 10.6 What Transfers Beyond LLM Reinforcement Learning?
+
+The recent LLM literature contains both broadly applicable algorithmic ideas and engineering techniques motivated by the particular computational characteristics of large language models.
+
+It is useful to separate them.
+
+| Technical development | General applicability | Important qualification |
+|---|---|---|
+| Independent proximal reference | Broad | Requires appropriate optimization and reference-update design |
+| Explicit importance weighting | Broad | Can introduce high variance |
+| Bounded policy staleness | Broad | Version lag is not equivalent to distribution mismatch |
+| In-flight weight synchronization | Broad | Requires correct behavior-probability tracking |
+| Numerical mismatch correction | Broad | Depends on actual execution discrepancy |
+| Approximate proximal forward | Workload-dependent | Most attractive when exact forward passes are expensive |
+| Long-sequence generation scheduling | Strongly workload-dependent | Benefits depend on variable rollout duration |
+| Critic-free group-relative optimization | Task-dependent | Does not automatically transfer to dense-reward Actor-Critic problems |
+
+The distinction between language generation and continuous control deserves particular attention.
+
+Language model RL often operates with sequence-level outcomes, expensive autoregressive generation, and optimization methods that do not require a conventional learned state-value critic.
+
+Traditional continuous control frequently uses dense rewards, learned value functions, bootstrapping, and long sequences of interacting decisions.
+
+Both are sequential decision-making problems. However, their reward structures, transition dynamics, computational bottlenecks, and value-estimation requirements can be very different.
+
+For this reason, the recent LLM literature provides valuable algorithmic and systems insights, but its empirical conclusions cannot be directly transferred to every continuous control problem.
+
+**Figure 25. Modern Asynchronous RL Research Map**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Problem</th><th>Earlier conceptual connection</th><th>Modern approach</th></tr></thead><tbody><tr><td>Optimization reference</td><td>PPO · GePPO · Decoupled PPO</td><td>AReaL</td></tr><tr><td>Cost of evaluating an anchor</td><td>Decoupled PPO</td><td>A-3PO</td></tr><tr><td>Numerical discrepancy</td><td>Importance sampling</td><td>Rollout–training mismatch</td></tr><tr><td>Freshness</td><td>IMPALA · IMPACT</td><td>PipelineRL</td></tr><tr><td>Influence of stale actions</td><td>Truncated policy gradients</td><td>LlamaRL / AIPO</td></tr></tbody></table></div>
+```
+
+Connections describe shared technical problems.
+
+
+
+## 11. A Unified View of Policy Mismatch
+
+I started with a question about the age of a batch. By this point I want to ask something more specific.
+
+What exactly needs to be corrected when training on experience generated by another policy?
+
+The answer depends on which quantity I'm trying to estimate. Reweighting an action, estimating the return that follows it, and keeping a policy update local are three different jobs.
+
+### 11.1 Not All Policy Mismatches Are the Same
+
+Here are the six distinctions I'd keep in my notes.
+
+**1. Action distribution mismatch**
+
+The sampled action comes from a distribution different from the one relevant to the current optimization objective.
+
+The basic correction is action-level importance sampling:
+
+$$
+\frac{\pi(a_t|s_t)}
+{\mu(a_t|s_t)}.
+$$
+
+This addresses the conditional action distribution at the sampled state, assuming appropriate support.
+
+It does not automatically correct the distribution of states.
+
+**2. Optimization drift**
+
+Repeated optimization can move the learner policy too far from the policy around which the local surrogate is constructed.
+
+Proximal clipping, trust-region constraints, KL regularization, and independent target policies address different aspects of this problem.
+
+Their purpose is to stabilize optimization rather than to perform complete distribution correction.
+
+**3. Temporal continuation mismatch**
+
+Future actions in a historical trajectory were generated by the behavior policy rather than the target policy.
+
+This can affect the estimation of returns, values, and advantages.
+
+[V-trace](#ref-impala) and related off-policy multi-step estimators address this issue through truncated temporal importance sampling and bootstrapping.
+
+**4. State visitation mismatch**
+
+Different policies visit different states.
+
+Even if action probabilities are corrected at every sampled state, the resulting expectation is still evaluated under the historical state distribution unless additional correction is introduced.
+
+In particular,
+
+$$
+\mathbb{E}_{s\sim d^\mu}
+\mathbb{E}_{a\sim\mu}
+\left[
+\frac{\pi(a|s)}{\mu(a|s)}f(s,a)
+\right]
+=
+\mathbb{E}_{s\sim d^\mu}
+\mathbb{E}_{a\sim\pi}
+[f(s,a)],
+$$
+
+which is not generally equal to
+
+$$
+\mathbb{E}_{s\sim d^\pi}
+\mathbb{E}_{a\sim\pi}
+[f(s,a)].
+$$
+
+A complete correction would additionally require an appropriate state occupancy ratio or another mechanism for accounting for the distribution difference.
+
+Standard [PPO](#ref-ppo), [IMPACT](#ref-impact), and [Decoupled PPO](#ref-decoupled-ppo) do not inherently provide complete state occupancy correction.
+
+**5. Execution-engine mismatch**
+
+The rollout and training systems may produce different action distributions even when using identical model parameters.
+
+This can require numerical alignment, accurate logging of sampling probabilities, or additional importance-weight correction.
+
+**6. Data freshness**
+
+Asynchronous collection, queues, slow workers, and repeated experience reuse can increase the discrepancy between behavior and learner policies.
+
+Freshness is primarily a system-level control problem.
+
+Weight synchronization, bounded queues, scheduling, and controlled reuse can reduce the extent of mismatch before algorithmic correction becomes necessary.
+
+These dimensions are not six independent sources of statistical error.
+
+Data freshness and execution discrepancy are mechanisms that can cause distribution mismatch. Optimization drift describes how a policy evolves. Action, temporal, and state distribution mismatch describe different consequences for learning.
+
+Nevertheless, separating them is useful because they require different diagnostic measures and correction mechanisms.
+
+**Figure 26. Unified Framework for Policy Mismatch**
+
+```{=html}
+<div class="scroll-table" tabindex="0"><table><thead><tr><th>Source</th><th>Learning consequence</th><th>Response</th></tr></thead><tbody><tr><td>Repeated optimization</td><td>Local reference drifts</td><td>Proximal clipping or KL control</td></tr><tr><td>Queues and reuse</td><td>Action and continuation mismatch</td><td>Importance weighting, V-trace or corrected GAE</td></tr><tr><td>Queues and reuse</td><td>State occupancy shifts</td><td>Fresh sampling or occupancy correction</td></tr><tr><td>Numerical differences</td><td>Action probabilities disagree</td><td>Align execution and log behavior probabilities</td></tr><tr><td>Delayed synchronization</td><td>Multiple mismatches can grow</td><td>Bound queues and refresh weights</td></tr></tbody></table></div>
+```
+
+Improving freshness can reduce several kinds of mismatch at once.
+
+
+### 11.2 A Unified Algorithm Comparison
+
+The algorithms discussed throughout this article can now be compared from a common perspective.
+
+**Table 27. Actor objectives, temporal correction, and experience reuse**
+
+| Algorithm | Proximal optimization | Action-level correction | Temporal correction | Experience reuse |
+|---|---|---|---|---|
+| Standard [PPO](#ref-ppo) | Behavior-relative clipping | Importance ratio within clipped surrogate | Standard [GAE](#ref-gae) in typical implementations | Multiple epochs within an iteration |
+| [IMPALA](#ref-impala) | No PPO-style clipping | Truncated importance weighting | V-trace | Not a primary multi-epoch reuse design |
+| [IMPACT](#ref-impact) | Independent target and modified ratio | Target-worker ratio modification | V-trace-style estimation | Circular buffer |
+| [GePPO](#ref-geppo) | Generalized clipping relative to current reference | Historical policy ratios | Off-policy corrected GAE | Multiple historical policies |
+| [Decoupled PPO](#ref-decoupled-ppo) | Independent proximal clipping | External importance weight | Not intrinsic to the method | Not prescribed |
+| AIPO | Upper cap on token importance weight; no separate proximal anchor in the actor gradient | Truncated importance weighting | Not intrinsic to the generic actor update | Supports asynchronous training |
+
+The table does not attempt to rank the algorithms.
+
+Instead, it highlights that methods described as asynchronous RL or asynchronous PPO can differ substantially in their underlying statistical assumptions and optimization objectives.
+
+Some primarily stabilize policy updates. Some estimate target-policy values from historical experience. Some redesign the lifecycle of collected data.
+
+Several combine these techniques.
+
+### 11.3 What I’m Taking Away
+
+The purpose of this review was not to find the most sophisticated correction mechanism or to establish a universal ranking of asynchronous RL algorithms.
+
+It was to understand why these different techniques exist, what problems they address, and whether the available evidence supports their necessity.
+
+Several conclusions emerge from the discussion.
+
+**First, [PPO](#ref-ppo) and [IMPALA](#ref-impala) can be understood as two different responses to a related policy mismatch problem.**
+
+PPO improves the utilization of collected experience through repeated local optimization. IMPALA improves computational efficiency through asynchronous actor-learner execution.
+
+Both introduce discrepancies between the behavior and learner policies, but their mathematical objectives are different.
+
+**Second, standard PPO does not require the current policy's advantage after every optimizer update.**
+
+The performance difference lemma explains why the advantage function of a reference policy is a valid starting point for local policy improvement.
+
+Using an old-policy advantage is therefore not inherently an estimation mistake.
+
+The relevant limitations include state visitation approximation, imperfect advantage estimation, and excessive policy movement.
+
+**Third, temporal off-policy correction has a sound motivation, but its empirical necessity depends on the training regime.**
+
+V-trace provides a principled approach to learning values from experience generated by another policy.
+
+Existing studies show that [GAE](#ref-gae) and V-trace can perform comparably in conventional on-policy continuous control.
+
+However, the studies reviewed here do not establish a general threshold of policy mismatch beyond which temporal correction becomes necessary.
+
+Nor do they isolate its contribution sufficiently across all asynchronous PPO variants.
+
+**Fourth, the benefit of temporal correction must be evaluated together with its potential costs.**
+
+Truncated temporal importance weights alter how future TD residuals contribute to an earlier value estimate.
+
+This can reduce the direct influence of long-horizon residuals, although it does not necessarily reduce the ability of a learned critic to propagate long-term information.
+
+Whether the overall effect improves or harms learning is ultimately an empirical question.
+
+**Fifth, [IMPACT](#ref-impact) anticipated several ideas that later appeared in [Decoupled PPO](#ref-decoupled-ppo) and modern asynchronous systems.**
+
+An independent target policy, controlled experience reuse, and separate synchronization schedules were already important components of asynchronous RL research in 2020.
+
+Decoupled PPO subsequently provided a cleaner separation between action-level importance sampling and proximal clipping.
+
+The two actor objectives remain mathematically distinct and imply different bias-variance trade-offs.
+
+**Sixth, policy version lag is not a sufficient measure of off-policyness.**
+
+The same number of policy versions can represent substantially different numbers of optimizer updates, depending on the training configuration.
+
+The same number of optimizer updates can also produce very different amounts of policy divergence.
+
+Meaningful analysis requires measurements in distribution space, including KL divergence, importance-ratio distributions, effective sample size, and temporal trace coefficients.
+
+**Finally, asynchronous RL is as much a systems problem as it is an optimization problem.**
+
+Recent work illustrates the importance of controlling experience freshness, scheduling rollout generation, synchronizing parameters, and accounting for numerical execution differences.
+
+Improving these mechanisms can reduce the statistical burden placed on policy optimization.
+
+The most complicated correction is not necessarily the best solution if the mismatch can be prevented at a lower cost.
+
+Here's where I've landed on the questions that brought me to these papers.
+
+| Research question | Current understanding |
+|---|---|
+| Is using the old policy's advantage inherently incorrect in PPO? | No. It follows from the local policy improvement framework. |
+| Does V-trace consistently outperform GAE in synchronous continuous control? | The large-scale study reviewed here did not find a significant advantage. |
+| Is V-trace necessary in asynchronous PPO? | Not established universally; likely dependent on actual mismatch and task characteristics. |
+| Do [GePPO](#ref-geppo) and IMPACT isolate the contribution of V-trace? | No dedicated comparison identified in the reviewed experiments. |
+| Does Decoupled PPO solve temporal advantage mismatch? | Not intrinsically. It separates sampling correction from proximal constraints. |
+| Does Decoupled PPO correct the state visitation distribution? | Not completely. |
+| Is IMPACT's actor objective better than Decoupled PPO? | A directly controlled comparison is needed. |
+| Is version lag a reliable standalone measure of off-policyness? | No. |
+| Does truncating temporal weights reduce direct long-horizon TD-residual contributions? | Yes, under the specified trace formulation. |
+| Does that necessarily harm long-horizon learning performance? | No; the practical impact remains an open empirical question. |
+| Is Decoupled PPO the established standard for robotics RL? | Insufficient public adoption evidence to make that claim. |
+
+If I had to debug an asynchronous PPO run tomorrow, I'd start by taking one batch and asking three questions. Which policy picked these actions? How different are their log probabilities under the learner? And which policy are my advantage targets supposed to describe?
+
+Those answers would change what I'd try first. If the queue is full of old rollouts, I'd look at scheduling and weight refresh. If the action ratios look fine but I'm worried about the continuation of a trajectory, that's where I'd want a controlled GAE versus V-trace comparison.
+
+The experiment I’d most like to see is still quite simple: keep the control task and learner fixed, vary the lag, and measure the actual policy divergence alongside return. That would give me a much better basis for choosing a correction than a rule like “switch after three versions.”
+
+## References
+
+### Foundations
+
+1. [Kakade, S., & Langford, J. (2002). *Approximately Optimal Approximate Reinforcement Learning*. ICML.]{#ref-kakade}
+   Performance difference identity and policy improvement foundations.
+
+2. [Schulman, J., et al. (2015). [Trust Region Policy Optimization](https://arxiv.org/abs/1502.05477). ICML.]{#ref-trpo}
+
+3. [Schulman, J., et al. (2016). [High-Dimensional Continuous Control Using Generalized Advantage Estimation](https://arxiv.org/abs/1506.02438). ICLR.]{#ref-gae}
+
+4. [Mnih, V., et al. (2016). [Asynchronous Methods for Deep Reinforcement Learning](https://arxiv.org/abs/1602.01783). ICML.]{#ref-a3c}
+
+5. [Schulman, J., et al. (2017). [Proximal Policy Optimization Algorithms](https://arxiv.org/abs/1707.06347).]{#ref-ppo}
+
+### Asynchronous RL and Off-Policy Policy Optimization
+
+6. [Espeholt, L., et al. (2018). [IMPALA: Scalable Distributed Deep-RL with Importance Weighted Actor-Learner Architectures](https://arxiv.org/abs/1802.01561). ICML.]{#ref-impala}
+
+7. [Luo, M., et al. (2020). [IMPACT: Importance Weighted Asynchronous Architectures with Clipped Target Networks](https://arxiv.org/abs/1912.00167). ICLR.]{#ref-impact}
+
+8. [Petrenko, A., et al. (2020). [Sample Factory: Egocentric 3D Control from Pixels at 100000 FPS with Asynchronous Reinforcement Learning](https://arxiv.org/abs/2006.11751). ICML.]{#ref-sample-factory}
+
+9. [Andrychowicz, M., et al. (2021). [What Matters for On-Policy Deep Actor-Critic Methods? A Large-Scale Study](https://arxiv.org/abs/2006.05990). ICLR.]{#ref-estimators}
+
+10. [Queeney, J., et al. (2021). [Generalized Proximal Policy Optimization with Sample Reuse](https://arxiv.org/abs/2111.00072). NeurIPS.]{#ref-geppo}
+
+11. [Rudin, N., et al. (2021). [Learning to Walk in Minutes Using Massively Parallel Deep Reinforcement Learning](https://arxiv.org/abs/2109.11978). CoRL.]{#ref-legged-gym}
+
+12. [Hilton, J., Cobbe, K., & Schulman, J. (2022). [Batch Size-Invariance for Policy Optimization](https://arxiv.org/abs/2110.00641). NeurIPS.]{#ref-decoupled-ppo}
+
+### Modern Asynchronous LLM RL
+
+13. [Fu, W., et al. (2025). [AReaL: A Large-Scale Asynchronous Reinforcement Learning System for Language Reasoning](https://arxiv.org/abs/2505.24298). NeurIPS.]{#ref-areal}
+
+14. [Piché, A., et al. (2025). [PipelineRL: Faster On-policy Reinforcement Learning for Long Sequence Generation](https://arxiv.org/abs/2509.19128).]{#ref-pipelinerl}
+
+15. [Yao, F., et al. (2025). [On the Rollout-Training Mismatch in Modern RL Systems](https://openreview.net/pdf/325f91538e61ba160793adc5029888c00d06fa7a.pdf). NeurIPS Workshop on Efficient Reasoning.]{#ref-mismatch}
+
+16. [Li, X., Wu, S., & Shen, Z. (2026). [A-3PO: Accelerating Asynchronous LLM Training with Staleness-aware Proximal Policy Approximation](https://arxiv.org/abs/2512.06547). Reinforcement Learning Conference.]{#ref-a3po}
+
+17. [[Wu et al., *LlamaRL: A Distributed Asynchronous Reinforcement Learning Framework for Efficient Large-scale LLM Training*](https://arxiv.org/abs/2505.24034), 2025 preprint.]{#ref-llamarl}
+
+### Implementation sources
+
+18. [[Legged Gym repository](https://github.com/leggedrobotics/legged_gym) and [the base configuration used in Figure 12](https://github.com/leggedrobotics/legged_gym/blob/8fa29acc6fd1910c3d9659eef6310bdd301cde0a/legged_gym/envs/base/legged_robot_config.py).]{#ref-legged-code}
+
+19. [AReaL project. [Staleness manager implementation](https://github.com/areal-project/AReaL/blob/main/areal/infra/staleness_manager.py).]{#ref-areal-code}
+
+20. [ServiceNow (2025). [PipelineRL technical blog](https://huggingface.co/blog/ServiceNow/pipelinerl).]{#ref-pipeline-blog}
+
+```{=html}
+<script src="article.js" defer></script>
+```
