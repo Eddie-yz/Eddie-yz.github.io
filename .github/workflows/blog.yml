@@ -26,7 +26,7 @@ jobs:
           version: '1.8.27'
       - name: Configure analytics
         env:
-          GA_ID: ${{ vars.GA4_MEASUREMENT_ID }}
+          GA_ID: ${{ vars.GA4_MEASUREMENT_ID || 'G-R2CNX516R7' }}
         run: |
           if [[ -n "$GA_ID" ]]; then
             [[ "$GA_ID" =~ ^G-[A-Z0-9]+$ ]] || { echo "Invalid GA4 measurement ID"; exit 1; }

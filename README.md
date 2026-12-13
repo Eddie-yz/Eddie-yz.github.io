@@ -18,6 +18,6 @@ Push your changes to `master`. The **Publish Quarto blog** workflow builds the s
 
 ## Analytics
 
-Create a GA4 web data stream for `https://eddie-yz.github.io`. In the repository, open **Settings → Secrets and variables → Actions → Variables** and save the measurement ID (beginning with `G-`) as `GA4_MEASUREMENT_ID`. Run the publishing workflow again to enable analytics. The site can publish without an ID, and local previews omit the tracking script by default.
+The publishing workflow adds GA4 measurement ID `G-R2CNX516R7` to the live site. To switch data streams, set the repository variable `GA4_MEASUREMENT_ID` and rerun the workflow. Local previews omit the tracking script.
 
-After publishing, open the GA4 Realtime report and check for `page_view`. Use the Pages and screens report to explore article views and trends by page path and date.
+Use the Pages and screens report to compare article views by page path and date. The asynchronous RL article sends `demo_interaction` on the first control interaction with each figure per page load. Register `demo_name` as an event-scoped custom dimension in GA4 to break down these events by figure.
