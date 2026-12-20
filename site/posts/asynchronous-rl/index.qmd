@@ -1,6 +1,6 @@
 ---
 title: "Rethinking PPO in Asynchronous Reinforcement Learning"
-subtitle: "From Policy Staleness and V-trace to IMPACT and Decoupled PPO"
+subtitle: "The Price of Training Efficiency"
 date: "2026-12"
 toc: true
 toc-depth: 2
