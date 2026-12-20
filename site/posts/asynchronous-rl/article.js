@@ -1,4 +1,6 @@
 (() => {
+  const chinese = document.documentElement.lang.startsWith("zh");
+  const labelFor = (en, zh) => chinese ? zh : en;
   const colors = ["#15644e","#ae5714","#245da0","#864084","#576668"];
   const fmt = n => Number(n.toFixed(4)).toString();
   function plot(host, series, xmin, xmax, xlabel, band, cursor) {
@@ -6,7 +8,7 @@
     const svg = document.createElementNS(ns, "svg");
     svg.setAttribute("viewBox","0 0 540 192");
     svg.setAttribute("role","img");
-    svg.setAttribute("aria-label",series.map(s=>s.name).join(", ")+" by "+xlabel);
+    svg.setAttribute("aria-label",series.map(s=>s.name).join(", ")+labelFor(" by ", "，横轴为 ")+xlabel);
     function add(tag, attrs, label) {
       const el=document.createElementNS(ns,tag);
       for(const [key,value] of Object.entries(attrs)) el.setAttribute(key,value);
@@ -35,11 +37,11 @@
     return {value:Math.min(x*a,Math.max(1-e,Math.min(1+e,x))*a),slope:flat?0:a,flat,boundary};
   }
   const settings={
-    2:[["A","Advantage",-2,2,.1,1],["e","Clip width",.05,.4,.01,.2],["r","Ratio",.2,2.5,.01,1]],
-    9:[["c","Trace coefficient",0,1,.01,.97],["g","Discount",0,1,.01,.99],["l","GAE lambda",0,1,.01,.95],["h","Horizon",0,200,1,40],["hz","Control frequency (Hz)",1,200,1,50]],
-    14:[["b","Worker probability",.001,1,.001,.5],["p","Target probability",.001,1,.001,.01],["u","Current probability",.001,1,.001,.02],["rho","Truncation",1,10,.1,2]],
-    18:[["k","Snapshot interval",1,25,1,10],["beta","EWMA retention",0,.99,.01,.9]],
-    20:[["lw","Historical weight (w)",-2,1,"any",Math.log10(1.5)],["r","Proximal ratio",.2,2,.01,1.1],["A","Advantage",-2,2,.1,1],["e","Clip width",.05,.4,.01,.2],["rho","IMPACT threshold",1,10,.1,2]]
+    2:[["A",labelFor("Advantage", "优势值 A"),-2,2,.1,1],["e",labelFor("Clip width", "裁剪宽度"),.05,.4,.01,.2],["r",labelFor("Ratio", "概率比"),.2,2.5,.01,1]],
+    9:[["c",labelFor("Trace coefficient", "迹系数"),0,1,.01,.97],["g",labelFor("Discount", "折扣因子"),0,1,.01,.99],["l",labelFor("GAE lambda", "GAE λ"),0,1,.01,.95],["h",labelFor("Horizon", "步数"),0,200,1,40],["hz",labelFor("Control frequency (Hz)", "控制频率（Hz）"),1,200,1,50]],
+    14:[["b",labelFor("Worker probability", "Worker 概率"),.001,1,.001,.5],["p",labelFor("Target probability", "Target 概率"),.001,1,.001,.01],["u",labelFor("Current probability", "当前概率"),.001,1,.001,.02],["rho",labelFor("Truncation", "截断阈值"),1,10,.1,2]],
+    18:[["k",labelFor("Snapshot interval", "快照更新间隔"),1,25,1,10],["beta",labelFor("EWMA retention", "EWMA 保留系数"),0,.99,.01,.9]],
+    20:[["lw",labelFor("Historical weight (w)", "历史权重 w"),-2,1,"any",Math.log10(1.5)],["r",labelFor("Proximal ratio", "Proximal 比例"),.2,2,.01,1.1],["A",labelFor("Advantage", "优势值 A"),-2,2,.1,1],["e",labelFor("Clip width", "裁剪宽度"),.05,.4,.01,.2],["rho",labelFor("IMPACT threshold", "IMPACT 阈值"),1,10,.1,2]]
   };
   for(const box of document.querySelectorAll(".rl-demo")){
     const id=Number(box.dataset.figure);
@@ -55,16 +57,16 @@
       function update(){state[key]=Number(input.value);value.textContent=name+" · "+fmt(key==="lw"?10**state[key]:state[key]);}
       update();input.oninput=()=>{update();draw();};inputs.push(()=>{input.value=start;update();});
     }
-    if(id===9){const check=document.createElement("input"), label=document.createElement("label");check.type="checkbox";label.append(check,"Include discount and GAE lambda");controls.append(label);check.oninput=()=>{combined=check.checked;draw();};inputs.push(()=>{check.checked=false;combined=false;});}
+    if(id===9){const check=document.createElement("input"), label=document.createElement("label");check.type="checkbox";label.append(check,labelFor("Include discount and GAE lambda", "计入折扣因子和 GAE λ"));controls.append(label);check.oninput=()=>{combined=check.checked;draw();};inputs.push(()=>{check.checked=false;combined=false;});}
     let play;
     if([4,15,24].includes(id)){
       const limit=id===15?16:7;
-      const stop=()=>{clearInterval(timer);timer=null;play.textContent="Play";};
+      const stop=()=>{clearInterval(timer);timer=null;play.textContent=labelFor("Play", "播放");};
       function advance(){step=step===limit?0:step+1;draw();if(step===limit)stop();}
-      play=button("Play",()=>{if(timer){stop();return;}if(step===limit)step=0;play.textContent="Pause";timer=setInterval(advance,850);draw();});
-      button("Step",()=>{stop();advance();});inputs.push(()=>{stop();step=0;});
+      play=button(labelFor("Play", "播放"),()=>{if(timer){stop();return;}if(step===limit)step=0;play.textContent=labelFor("Pause", "暂停");timer=setInterval(advance,850);draw();});
+      button(labelFor("Step", "前进一步"),()=>{stop();advance();});inputs.push(()=>{stop();step=0;});
     }
-    button("Reset",()=>{inputs.forEach(fn=>fn());draw();});
+    button(labelFor("Reset", "重置"),()=>{inputs.forEach(fn=>fn());draw();});
     function lanes(rows,active) {
       chart.replaceChildren();
       for(const [label,cells] of rows){
@@ -84,33 +86,33 @@
       const {A,e,r,c,g,l,h,hz,b,p,u,rho,k,beta,lw}=state;
       if(id===2){
         const s=surrogate(r,A,e);
-        plot(chart,[{name:"Unclipped",f:x=>x*A},{name:"PPO",f:x=>surrogate(x,A,e).value}],.2,2.5,"Probability ratio",A>0?[1+e,2.5]:A<0?[.2,1-e]:[.2,2.5],r);
-        result.value="Objective "+fmt(s.value)+" · slope "+(s.boundary?"undefined at the kink":fmt(s.slope));
+        plot(chart,[{name:labelFor("Unclipped", "未裁剪"),f:x=>x*A},{name:"PPO",f:x=>surrogate(x,A,e).value}],.2,2.5,labelFor("Probability ratio", "动作概率比"),A>0?[1+e,2.5]:A<0?[.2,1-e]:[.2,2.5],r);
+        result.value=labelFor("Objective ", "目标值 ")+fmt(s.value)+labelFor(" · slope ", " · 斜率 ")+(s.boundary?labelFor("undefined at the kink", "拐点处不可导"):fmt(s.slope));
       } else if(id===9){
-        const weights=[1,.98,.95,.9,c].map((v,i)=>({name:(i===4?"Selected ":"")+"c = "+v,f:x=>((combined?g*l:1)*v)**x}));
-        plot(chart,weights,0,200,"Horizon (steps)",null,h);result.value="Remaining weight "+fmt(weights[4].f(h))+" at "+h+" steps ("+fmt(h/hz)+" s)";
+        const weights=[1,.98,.95,.9,c].map((v,i)=>({name:(i===4?labelFor("Selected ", "选定值 "):"")+"c = "+v,f:x=>((combined?g*l:1)*v)**x}));
+        plot(chart,weights,0,200,labelFor("Horizon (steps)", "时间跨度（步）"),null,h);result.value=labelFor("Remaining weight ", "剩余权重 ")+fmt(weights[4].f(h))+labelFor(" at ", "，第 ")+h+labelFor(" steps (", " 步（")+fmt(h/hz)+labelFor(" s)", " 秒）");
       } else if(id===14){
-        const floor=b/rho,den=Math.max(p,floor);result.value="Learner / worker: "+fmt(u/b)+"   ·   Learner / target: "+fmt(u/p)+"\nWorker floor: "+fmt(floor)+"   ·   Selected denominator: "+fmt(den)+" ("+(p===floor?"tie":p>floor?"target":"worker floor")+")\nIMPACT ratio: "+fmt(u/den);
+        const floor=b/rho,den=Math.max(p,floor);result.value=labelFor("Learner / worker: ", "Learner / Worker：")+fmt(u/b)+labelFor("   ·   Learner / target: ", "   ·   Learner / Target：")+fmt(u/p)+labelFor("\nWorker floor: ", "\nWorker 下限：")+fmt(floor)+labelFor("   ·   Selected denominator: ", "   ·   实际分母：")+fmt(den)+" ("+(p===floor?labelFor("tie", "相等"):p>floor?labelFor("target", "目标概率"):labelFor("worker floor", "Worker 下限"))+labelFor(")\nIMPACT ratio: ", ")\nIMPACT 比例：")+fmt(u/den);
       } else if(id===18){
         const path=Array.from({length:61},(_,t)=>.035*t+.32*Math.sin(t/5)),avg=[path[0]];
         for(let i=1;i<path.length;i++)avg[i]=beta*avg[i-1]+(1-beta)*path[i];
-        plot(chart,[{name:"Learner",f:t=>path[Math.floor(t)]},{name:"Snapshot",f:t=>path[k*Math.floor(t/k)]},{name:"EWMA",f:t=>avg[Math.floor(t)]}],0,60,"Optimizer step");
+        plot(chart,[{name:labelFor("Learner", "学习器"),f:t=>path[Math.floor(t)]},{name:labelFor("Snapshot", "定期快照"),f:t=>path[k*Math.floor(t/k)]},{name:"EWMA",f:t=>avg[Math.floor(t)]}],0,60,labelFor("Optimizer step", "优化步数"));
       } else if(id===20){
         const w=10**lw;
         result.value=[["PPO",r*w,1],["IMPACT",r*Math.min(1,rho*w),1],["Decoupled PPO",r,w]].map(([name,x,scale])=>{
-          const s=surrogate(x,A,e);return name+"   ·   ratio "+fmt(x)+"   ·   objective "+fmt(scale*s.value)+"   ·   log-probability gradient "+(s.boundary?"undefined":fmt(scale*x*s.slope))+"   ·   "+(s.boundary?"at kink":s.flat?"saturated":"inside active region");
+          const s=surrogate(x,A,e);return name+labelFor("   ·   ratio ", "   ·   比例 ")+fmt(x)+labelFor("   ·   objective ", "   ·   目标值 ")+fmt(scale*s.value)+labelFor("   ·   log-probability gradient ", "   ·   对数概率梯度 ")+(s.boundary?labelFor("undefined", "不可导"):fmt(scale*x*s.slope))+"   ·   "+(s.boundary?labelFor("at kink", "拐点"):s.flat?labelFor("saturated", "已饱和"):labelFor("inside active region", "有效区间"));
         }).join("\n");
       } else if(id===15){
-        const slots=[0,1,2,3].map(i=>{const uses=Math.floor((step+3-i)/4);const cycle=Math.max(0,Math.floor((uses-1)/2));return (step>0&&(step-1)%4===i?"▶ ":"")+"Slot "+(i+1)+" · batch "+(i+4*cycle+1)+" · V"+(i+4*cycle)+" · uses "+(uses?1+(uses-1)%2:0)+"/2";});lanes([["Buffer",slots.map(s=>s.split(" · ").slice(1).join(" · "))]],(step+3)%4);result.value=slots.join("\n");
+        const slots=[0,1,2,3].map(i=>{const uses=Math.floor((step+3-i)/4);const cycle=Math.max(0,Math.floor((uses-1)/2));return (step>0&&(step-1)%4===i?"▶ ":"")+labelFor("Slot ", "槽位 ")+(i+1)+labelFor(" · batch ", " · 批次 ")+(i+4*cycle+1)+" · V"+(i+4*cycle)+labelFor(" · uses ", " · 已用 ")+(uses?1+(uses-1)%2:0)+"/2";});lanes([[labelFor("Buffer", "缓冲区"),slots.map(s=>s.split(" · ").slice(1).join(" · "))]],(step+3)%4);result.value=slots.join("\n");
       } else if(id===24){
         const versions=Array.from({length:step+1},(_,i)=>Math.floor(i/2));
-        const seq=Array.from({length:8},(_,i)=>"V"+Math.floor(i/2));lanes([["Fixed",seq.map(()=>"V0")],["In-flight",seq],["Learner",seq]],step);
-        result.value="Token: "+(step+1)+"   ·   Learner: V"+versions.at(-1)+"\nFixed rollout: "+versions.map(()=>"V0").join(" → ")+"   ·   lag "+versions.at(-1)+"\nIn-flight refresh: "+versions.map(v=>"V"+v).join(" → ")+"   ·   lag 0";
+        const seq=Array.from({length:8},(_,i)=>"V"+Math.floor(i/2));lanes([[labelFor("Fixed", "固定权重"),seq.map(()=>"V0")],[labelFor("In-flight", "中途刷新"),seq],[labelFor("Learner", "学习器"),seq]],step);
+        result.value=labelFor("Token: ", "Token：")+(step+1)+labelFor("   ·   Learner: V", "   ·   学习器：V")+versions.at(-1)+labelFor("\nFixed rollout: ", "\n固定权重：")+versions.map(()=>"V0").join(" → ")+labelFor("   ·   lag ", "   ·   落后版本数 ")+versions.at(-1)+labelFor("\nIn-flight refresh: ", "\n中途同步：")+versions.map(v=>"V"+v).join(" → ")+labelFor("   ·   lag 0", "   ·   落后版本数 0");
       } else {
         const v=Math.floor(step/4)*3,phase=step%4;
         const ticks=Array.from({length:8},(_,i)=>i);
-        lanes([["PPO actor",ticks.map(i=>i%4?"Idle":"V"+Math.floor(i/4)*3)],["PPO learner",ticks.map(i=>i%4?"V"+(i-Math.floor(i/4)):"Idle")],["IMPALA worker",ticks.map(i=>"V"+(i-i%3))],["IMPALA learner",ticks.map(i=>"V"+i)]],step);
-        result.value="Tick "+step+"\nPPO actor: "+(phase?"waiting":"collect V"+v)+"   ·   learner: "+(phase?"update V"+(v+phase):"waiting for batch")+"\nIMPALA learner: V"+step+"   ·   collecting workers: "+[2,3,4].map(period=>"V"+(step-step%period)).join(" / ");
+        lanes([["PPO actor",ticks.map(i=>i%4?labelFor("Idle", "等待"):"V"+Math.floor(i/4)*3)],["PPO learner",ticks.map(i=>i%4?"V"+(i-Math.floor(i/4)):labelFor("Idle", "等待"))],["IMPALA worker",ticks.map(i=>"V"+(i-i%3))],["IMPALA learner",ticks.map(i=>"V"+i)]],step);
+        result.value=labelFor("Tick ", "时刻 ")+step+"\nPPO actor: "+(phase?labelFor("waiting", "等待"):labelFor("collect V", "采样 V")+v)+labelFor("   ·   learner: ", "   ·   学习器：")+(phase?labelFor("update V", "更新至 V")+(v+phase):labelFor("waiting for batch", "等待数据"))+"\nIMPALA learner: V"+step+labelFor("   ·   collecting workers: ", "   ·   采样中的 worker：")+[2,3,4].map(period=>"V"+(step-step%period)).join(" / ");
       }
     }
     draw();

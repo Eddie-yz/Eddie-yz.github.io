@@ -1,9 +1,12 @@
 ---
+header-includes: |
+  <link rel="alternate" hreflang="en" href="https://eddie-yz.github.io/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://eddie-yz.github.io/zh/">
 title: "Technical Notes"
 description: "Personal notes on autonomous driving, perception, robotics, and reinforcement learning, inspired by everyday engineering problems and the questions behind them."
 body-classes: blog-home
 listing:
-  contents: posts
+  contents: "/posts/**/index.qmd"
   type: default
   fields: [title, subtitle, date]
   date-format: "MMMM YYYY"

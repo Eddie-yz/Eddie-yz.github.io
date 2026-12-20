@@ -1,0 +1,1591 @@
+---
+header-includes: |
+  <link rel="alternate" hreflang="en" href="https://eddie-yz.github.io/posts/asynchronous-rl/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://eddie-yz.github.io/zh/posts/asynchronous-rl/">
+title: "重新思考异步强化学习中的 PPO"
+subtitle: "训练效率的代价"
+date: "2026-12"
+toc: true
+toc-depth: 2
+css: ../../../posts/asynchronous-rl/article.css
+toc-title: 目录
+---
+
+## 1. 问题是怎么来的 {#background}
+
+假设我采了一批数据，只在上面做两次 optimizer update。第二次更新时，手里的 policy 就已经和当初选出这些动作的 policy 不一样了。我甚至还没加 rollout worker，也没用队列。普通的 [PPO](#ref-ppo) 就会遇到这件事。
+
+这也是我开始琢磨 *stale* 这个词的原因。说训练效率，我脑子里其实有两笔账。
+
+- **Sample efficiency**：跟环境交互一次，能从这份经验里多学到多少东西？
+- **计算效率**：环境仿真、推理、训练能不能同时跑，少花点时间互相等？
+
+PPO 让一批数据多跑几个 epoch。异步 RL 则让 worker 在 learner 更新时继续采样。前一种情况里，数据留在原地，learner 往前走。后一种情况里，worker 可能还没采完这一批，learner 就已经更新了好几次。
+
+我最想弄清楚的是，一条旧数据到了手里，我到底该修正什么？知道新旧 policy 选中这个动作的概率，我就能给它重新加权。可几步之后拿到的 reward 呢？那也是旧 policy 一路做选择才得到的。**这段未来，我要修正到哪一步？**
+
+最近 LLM 训练又把这个问题带回了大家的视野。我想先从 PPO 和 [IMPALA](#ref-impala) 讲起，看看它们为什么给出了不同的答案，再回到我更关心的连续控制场景，看看哪些额外的计算确实值得做。
+
+**图 1　提高训练效率的两条路**
+
+| 想提高什么 | 怎么做 | 为什么会有 policy lag |
+|---|---|---|
+| 样本利用率 | PPO 用同一批数据优化多轮 | 数据固定，learner 在变 |
+| 计算吞吐量 | 采样和训练并行 | worker 可能还在用旧权重 |
+
+## 2. 先回头看一眼 PPO {#a-quick-recap-of-ppo}
+
+我觉得把系统缩小到一个 learner、一批数据，反而容易看清楚每一步发生了什么。
+
+### 2.1 从 Policy Gradient 到 PPO {#from-policy-gradient-to-proximal-policy-optimization}
+
+从最基本的 policy gradient 写起。
+
+$$
+\nabla_\theta J(\theta)
+=
+\mathbb{E}_{s_t,a_t\sim\pi_\theta}
+\left[
+\nabla_\theta\log\pi_\theta(a_t|s_t)
+A^{\pi_\theta}(s_t,a_t)
+\right].
+$$
+
+最直接的做法是用当前 policy 采样、估计 advantage、更新一次，然后重新采样。可如果跟环境交互很贵，我当然想让这批数据再多用几次。问题在于每次更新都会改变 policy，而当时采到的动作已经固定了。
+
+[TRPO](#ref-trpo) 用信赖域限制更新幅度。[PPO](#ref-ppo) 把这个思路做成了更方便用一阶优化器训练的 surrogate objective。为了后面能把几篇论文放在一起看，我统一用下面这套记号。
+
+| 符号 | 含义 |
+|---|---|
+| $\pi_b$ | 采集数据的 behavior policy |
+| $\pi_\theta$ | 正在优化的当前 policy |
+| $\pi_p$ | 约束更新的 proximal policy |
+| $V^\pi$ | policy $\pi$ 的状态价值函数 |
+| $A^\pi$ | policy $\pi$ 的 advantage 函数 |
+
+在标准 PPO 里，前一轮的快照同时承担两个角色。
+
+$$
+\pi_b=\pi_p.
+$$
+
+现在看这个等式好像理所当然。等我把两个角色拆开，再问 advantage 应该属于谁，事情就有意思了。
+
+### 2.2 Importance Sampling 和 Proximal Clipping {#importance-sampling-and-proximal-clipping}
+
+[PPO](#ref-ppo) 的 clipped objective 是
+
+$$
+L^{\mathrm{PPO}}(\theta)
+=
+\mathbb{E}_{(s_t,a_t)\sim\pi_b}
+\left[
+\min\left(
+r_t(\theta)\hat A_t,
+\operatorname{clip}
+(r_t(\theta),1-\epsilon,1+\epsilon)\hat A_t
+\right)
+\right],
+$$
+
+其中的概率比为
+
+$$
+r_t(\theta)
+=
+\frac{\pi_\theta(a_t|s_t)}
+{\pi_b(a_t|s_t)}.
+$$
+
+我习惯把这里的两件事分开看。给定同一个状态，importance ratio 调整旧 policy 采到的动作在新分布下的权重。Clipping 则决定模型朝着有利方向走了多远以后，继续走还能不能从这个样本得到激励。
+
+当 $A>0$，我希望提高动作概率。比例超过 $1+\epsilon$ 后，继续提高概率，目标值也不会再涨。换成 $A<0$，我希望降低动作概率，这次起作用的是下界 $1-\epsilon$。
+
+有个很容易混淆的细节。进入平台区后，变成零的是这个样本对比例的直接导数。目标值本身仍然可能很大。
+
+**图 2　把 advantage 的正负号换一下，看看平台区落在哪边**
+
+```{=html}
+<div class="rl-demo" data-figure="2"><p>这里只画 actor surrogate。切换 advantage 的正负号，观察平台区如何换边。</p></div>
+```
+
+Clipping 只改了目标函数的形状。别的样本仍会更新共享参数，也就可能继续改变这个动作的概率。所以我不会把 clipping 区间当作 KL 的硬上限。有些实现还会监控实际 KL，偏得太远就提前结束优化。
+
+### 2.3 只要复用数据，就可能产生 Policy Lag {#sample-reuse-naturally-creates-policy-lag}
+
+假设这一轮 [PPO](#ref-ppo) 用 $\pi_0$ 采了一批数据，接着做下面这些更新。
+
+$$
+\pi_0\rightarrow\pi_1\rightarrow\pi_2
+\rightarrow\cdots\rightarrow\pi_N.
+$$
+
+第一次更新之后，模型已经变了。这一轮剩下的每个 minibatch，动作仍然都来自 $\pi_0$。所以即使训练完全同步，迭代内部也有 policy lag。
+
+我真正依赖的假设是，policy 还在参考点附近，这个局部近似仍然有用。等到下一轮用 $\pi_N$ 重新采样，数据的参考点才跟着刷新。
+
+**图 3　一轮 PPO 里的版本变化**
+
+| 采样 | 更新 1 | 更新 2 | 更新 N | 下一轮采样 |
+|---|---|---|---|---|
+| V0，固定数据 | V0 数据 → V1 | V0 数据 → V2 | V0 数据 → VN | 用 VN 采新数据 |
+
+## 3. IMPALA 和 V-trace 如何处理 Policy Lag {#impala-and-v-trace-a-different-response-to-policy-lag}
+
+### 3.1 两条研究路线碰到了同一个问题 {#two-research-directions-one-shared-problem}
+
+我喜欢把 [PPO](#ref-ppo) 和 [IMPALA](#ref-impala) 放在一起读。OpenAI 在 2017 年提出 PPO，DeepMind 的 IMPALA 则发表于 ICML 2018。时间只差一年左右，出发点却很不同。
+
+PPO 关心一批样本能用几次。IMPALA 关心一群 actor 怎么持续给 learner 供数据，让计算资源少闲着。两边最后都得回答一个问题：当初采样的 policy 跟现在要训练的 policy 已经有了差距，怎么办？
+
+| | PPO | IMPALA |
+|---|---|---|
+| 首要目标 | 提高样本利用率，稳定优化 | 提高分布式训练吞吐量 |
+| 做法 | 同一批数据优化多轮 | actor 和 learner 并行 |
+| 落后的来源 | 固定数据上反复更新 | 采样和学习异步进行 |
+| 应对方式 | 局部 surrogate 和 clipping | off-policy Actor-Critic 修正 |
+
+这是我把两篇论文串起来的读法。PPO 主要控制 learner 从参考点走多远。IMPALA 还要用其他 policy 采到的轨迹估计目标 policy 的价值和梯度。
+
+**图 4　同步 PPO 和异步 IMPALA 的训练节奏**
+
+```{=html}
+<div class="rl-demo" data-figure="4"><p>示意时间线。PPO 交替采样和优化，IMPALA 的 worker 在 learner 更新时仍能继续采样。</p></noscript></div>
+```
+
+### 3.2 异步 Actor-Learner 架构 {#the-asynchronous-actor-learner-architecture}
+
+在 [IMPALA](#ref-impala) 里，多个 actor 分头采集轨迹，然后把数据送到 learner。learner 持续更新，再把新权重发回去。
+
+比如一个 actor 用 V7 开始采样。等轨迹排完队，learner 已经到了 V10。就算这批数据只用一次，它也可能已经旧了。更麻烦的是，从当前状态往后走的那段轨迹，也一路用着旧 policy。只把眼前这个动作的概率调对，后面的回报依然带着旧 policy 的影响。
+
+### 3.3 V-trace {#v-trace}
+
+[IMPALA](#ref-impala) 引入了 V-trace。记采样策略为 $\mu$，目标策略为 $\pi$。先定义两个截断的 importance ratio。
+
+$$
+\rho_t
+=
+\min\left(
+\bar\rho,
+\frac{\pi(a_t|s_t)}
+{\mu(a_t|s_t)}
+\right),
+$$
+
+$$
+c_t
+=
+\min\left(
+\bar c,
+\frac{\pi(a_t|s_t)}
+{\mu(a_t|s_t)}
+\right).
+$$
+
+再写出一步 TD residual。
+
+$$
+\delta_t
+=
+r_t+\gamma V(s_{t+1})-V(s_t).
+$$
+
+V-trace 给出的状态价值目标是
+
+$$
+v_t
+=
+V(s_t)
++
+\sum_{k=t}^{t+n-1}
+\gamma^{k-t}
+\left(
+\prod_{i=t}^{k-1}c_i
+\right)
+\rho_k\delta_k.
+$$
+
+我读这个式子时会盯住两个位置。$\rho_k$ 乘在第 $k$ 步自己的 TD residual 上。前面一串 $c_j$ 决定这个 residual 往回传到 $t$ 时还能剩下多大权重。
+
+有了修正过的下一步价值，就可以构造给定当前动作的估计。
+
+$$
+q_t=r_t+\gamma v_{t+1}.
+$$
+
+对应的 actor 梯度可以写成
+
+$$
+g_t
+=
+\rho_t^{\mathrm{PG}}
+\nabla_\theta\log\pi_\theta(a_t|s_t)
+\left[
+r_t+\gamma v_{t+1}-V(s_t)
+\right],
+$$
+
+这里当前动作的 $\rho_t^{\mathrm{PG}}$ 可以单独设截断阈值。它给 actor 的这一项加权，$v_{t+1}$ 则带回了后续轨迹的信息。
+
+**图 5　沿着轨迹看 V-trace 在修正什么**
+
+| 估计量 | 当前 | 下一步 | 再下一步 |
+|---|---|---|---|
+| Actor | 动作权重 × advantage | 用修正后的价值 bootstrap | |
+| V-trace 价值修正 | $\rho_t\delta_t$ | $\gamma c_t\rho_{t+1}\delta_{t+1}$ | $\gamma^2 c_t c_{t+1}\rho_{t+2}\delta_{t+2}$ |
+| GAE | $\delta_t$ | $\gamma\lambda\delta_{t+1}$ | $(\gamma\lambda)^2\delta_{t+2}$ |
+
+截断也有代价。原论文的分析里，$\bar\rho$ 会影响价值估计最终对应的策略，$\bar c$ 则影响迹的传播和收敛速度。所以看到一个实现写了 V-trace，我还会往下看它具体截断了什么。
+
+## 4. 为什么我在连续控制里更常看到 PPO？ {#why-did-ppo-become-the-dominant-approach}
+
+[PPO](#ref-ppo) 和 [IMPALA](#ref-impala) 出现的时间很接近。在机器人和连续控制的工作里，PPO 却更常作为 baseline 出现。我的猜测跟试跑一个新任务需要搭多少东西有关。
+
+有一批并行环境和一个 Actor-Critic，就很容易开始试 PPO。一批轨迹可以反复用，采样成本也能摊薄。IMPALA 的收益更依赖分布式架构，得先处理好 worker、队列、网络通信和权重同步。
+
+后来 GPU 仿真能同时跑几千个环境，同步采样本身就很快了。这又改变了搭建异步系统的收益。这些是我从工程角度想到的解释，光凭采用率还很难分辨各自占了多大比重。
+
+即便最后选了 PPO，我还是会从 IMPALA 里借两个想法：让 actor 和 learner 异步工作，以及用 V-trace 修正跨时间的估计。它们可以独立讨论。
+
+**图 6　两条研究路线的交汇**
+
+| 方向 | 早期工作 | 后续工作 |
+|---|---|---|
+| 局部策略改进 | [TRPO](#ref-trpo)（2015）→ PPO（2017） | [GePPO](#ref-geppo)（2021）、[Decoupled PPO](#ref-decoupled-ppo)（2022） |
+| 分布式训练 | [A3C](#ref-a3c)（2016）→ IMPALA（2018） | [IMPACT](#ref-impact)（2020）、[Sample Factory](#ref-sample-factory)（2020） |
+
+这里按思路和时间整理。PPO 的年份取自预印本，箭头只表示时间顺序。
+
+## 5. 标准 PPO 为什么没有修正未来的价值？ {#why-does-standard-ppo-not-correct-future-values}
+
+这是我读 [V-trace](#ref-impala) 时最想弄明白的地方。同样是旧数据，为什么 PPO 在 actor 里乘一个动作概率比就开始更新，而 IMPALA 还要一路修正后面的价值？是理论上用不着，还是大家试过以后觉得收益太小？
+
+让我想通这一点的是把策略改进的恒等式写下来，逐项检查每个期望究竟是对谁取的。
+
+### 5.1 用旧 policy 的 advantage 有什么问题？ {#old-policy-advantage-is-not-necessarily-wrong}
+
+从 [performance difference lemma](#ref-kakade) 开始。对折扣 MDP，先定义归一化的折扣状态访问分布。
+
+$$
+d^\pi(s)
+=
+(1-\gamma)
+\sum_{t=0}^{\infty}
+\gamma^t
+\Pr_\pi(s_t=s).
+$$
+
+两个策略的性能差可以精确地写成
+
+$$
+J(\pi_\theta)-J(\pi_b)
+=
+\frac{1}{1-\gamma}
+\mathbb{E}_{\substack{
+s\sim d^{\pi_\theta}\\
+a\sim\pi_\theta
+}}
+\left[
+A^{\pi_b}(s,a)
+\right].
+$$
+
+我第一次认真看这个等式时，最在意的是右边的上标。状态和动作来自新 policy，**advantage 却属于旧 policy**。这一步甚至还没有做近似。
+
+近似出现在下一步。为了拿手里这批数据来算，我用旧 policy 的状态访问分布替代新分布。
+
+$$
+d^{\pi_\theta}(s)
+\approx
+d^{\pi_b}(s).
+$$
+
+然后在给定状态下，用 importance sampling 把动作的期望改写到 $\pi_b$ 上。
+
+$$
+L_{\pi_b}(\pi_\theta)
+=
+\mathbb{E}_{\substack{
+s\sim d^{\pi_b}\\
+a\sim\pi_b
+}}
+\left[
+\frac{\pi_\theta(a|s)}
+{\pi_b(a|s)}
+A^{\pi_b}(s,a)
+\right].
+$$
+
+只要满足支撑集条件，动作这一层的变换是精确的。状态分布那里留下的误差，才是 [TRPO](#ref-trpo) 里要通过限制更新幅度来控制的问题之一。
+
+这样一来，我就能理解为什么 PPO 在每个 optimizer step 之后都不必重算当前 policy 的 advantage。把 $A^{\pi_b}$ 换成 $A^{\pi_\theta}$，连正在优化的那个局部目标也跟着变了。
+
+**图 7　PPO 在哪里做了近似？**
+
+| 表达式 | 状态分布 | 动作分布 | Advantage |
+|---|---|---|---|
+| 精确性能差 | 新 policy | 新 policy | 旧 policy |
+| 局部 surrogate | 旧 policy | 旧动作按新 policy 重加权 | 旧 policy |
+
+在这个局部 surrogate 上再加 clipping，就到了 PPO 的目标。
+
+### 5.2 Policy Improvement 和 Off-Policy Evaluation {#policy-improvement-vs.-off-policy-policy-evaluation}
+
+[PPO](#ref-ppo) 问的是，从旧策略出发，往哪里走能改善性能？[IMPALA](#ref-impala) 还得问，拿到一段其他策略走过的轨迹，怎么估计目标策略继续走下去的价值？
+
+| | 标准 PPO | IMPALA |
+|---|---|---|
+| 视角 | 局部策略改进 | Off-policy Actor-Critic |
+| Advantage 的参考策略 | 旧 policy | 目标 policy |
+| 样本 | 最近一轮 rollout | 异步轨迹 |
+| 稳定机制 | Proximal clipping | 截断 importance sampling |
+| 时序修正 | 目标本身没有规定 | V-trace |
+
+这解释了两者在时序修正上的差别。PPO 当然也会受价值估计误差影响，尤其是下一轮刚开始的时候。
+
+### 5.3 标准 PPO 也会有 Critic Lag {#critic-lag-still-exists-in-standard-ppo}
+
+假设我用 $\pi_0$ 采样并构造 critic 的训练目标。接下来 actor 一路更新到 $\pi_N$，critic 的参数也在变。即使 critic 完美拟合了这批目标，它学到的仍然更接近 $\pi_0$ 的价值。
+
+在本轮局部优化里，这件事很自然。到了下一轮，$\pi_N$ 已经开始和环境交互，我却可能还在用上轮的 critic 给它算 bootstrap value。
+
+我会把误差分成两部分。一部分是 **fitting error**，critic 连旧目标都还没拟合好。另一部分是 **policy lag**，即使拟合得很好，被评估的策略也已经换了。
+
+反复采样和拟合能让 critic 逐步追上来。用新训练的 critic 重算一次 advantage，能改善第一种误差，第二种还要看训练数据和目标对应的 policy。
+
+**图 8　跨两轮更新看 actor 和 critic**
+
+| 迭代 | 采样 | Actor 更新 | Critic 的监督信号 |
+|---|---|---|---|
+| k | 策略 k | k → k+1 | 来自第 k 轮的轨迹 |
+| k+1 | 策略 k+1 | k+1 → k+2 | 目标已刷新，参数还可能落后 |
+
+### 5.4 为什么 GAE 能容忍一部分 Critic 误差？ {#gaes-natural-tolerance-to-critic-errors}
+
+我喜欢从一个极端情况看 [GAE](#ref-gae)。先把完整的式子列出来。
+
+$$
+\hat A_t^{\mathrm{GAE}}
+=
+\sum_{k=0}^{T-t-1}
+(\gamma\lambda)^k
+\delta_{t+k},
+$$
+
+这里
+
+$$
+\delta_t=r_t+\gamma V(s_{t+1})-V(s_t).
+$$
+
+令 $\lambda=1$，把相邻的 TD residual 展开，中间的价值项正好抵消。
+
+$$
+\hat A_t
+=
+\sum_{k=0}^{T-t-1}\gamma^k r_{t+k}
++
+\gamma^{T-t}V(s_T)
+-
+V(s_t).
+$$
+
+如果采到了真正终止的完整 episode，最后的 bootstrap 项也消失了。
+
+$$
+\hat A_t=G_t-V(s_t).
+$$
+
+这时 $V(s_t)$ 只充当一个与当前动作无关的 baseline。对标准 policy gradient，有
+
+$$
+\mathbb{E}_{a\sim\pi(\cdot|s)}
+\left[
+\nabla_\theta\log\pi_\theta(a|s)V(s)
+\right]
+=0.
+$$
+
+所以即使 critic 没学准，这个 baseline 也可以帮助降低方差，而不改变梯度的期望。
+
+不过，$\lambda<1$ 时中间的误差抵消不干净。轨迹如果被提前截断，结尾还要依赖 bootstrap。再加上 PPO clipping 会用到 advantage 的符号和大小，baseline 的这条性质并不能保证 clipped objective 不受影响。
+
+| GAE 设置 | 对价值估计的依赖 |
+|---|---|
+| $\lambda=0$ | 一步 TD，强依赖 critic 的准确度 |
+| $0<\lambda<1$ | 在 bootstrap 偏差和回报方差之间折中 |
+| $\lambda=1$ | 完整 episode 上接近 Monte Carlo，中间的价值项相消 |
+
+GAE 本身没有做 off-policy correction。它对某些价值误差的容忍度，倒是能帮助理解为什么简单的做法有时就够用了。
+
+### 5.5 时序修正也有代价 {#temporal-correction-comes-with-its-own-costs}
+
+如果想把之后所有动作都按目标策略重新加权，最直接的做法是把每一步的 likelihood ratio 乘起来。
+
+$$
+W_{t:t+H}
+=
+\prod_{k=t}^{t+H}
+\frac{\pi(a_k|s_k)}
+{\mu(a_k|s_k)}.
+$$
+
+单步的比例就算都接近 1，连乘很多步之后，方差也可能变得很大。[V-trace](#ref-impala) 会对系数做截断。以阈值 1 为例，
+
+$$
+c_t
+=
+\min\left(
+1,
+\frac{\pi(a_t|s_t)}
+{\mu(a_t|s_t)}
+\right).
+$$
+
+往后看 $H$ 步，额外的累计权重就是
+
+$$
+C_H=\prod_{i=1}^{H}c_{t+i}.
+$$
+
+假设每一步都是 0.98，50 步后还剩约 0.364。换成 0.95，就只剩约 0.077。这还是没算 $\gamma$ 和 $\lambda$ 的结果。
+
+**图 9　时间越长，权重还剩多少？**
+
+```{=html}
+<div class="rl-demo" data-figure="9"><p>假设每一步的系数都相同。曲线展示数学上的权重衰减。</p></div>
+```
+
+我有点在意这个衰减。如果一个动作的影响很久以后才出现，修正 off-policy 偏差的同时，会不会把那个远处的信号也压得太小了？
+
+对单次更新里远处 TD residual 的直接贡献，数学上确实如此。但一个训练充分的 critic 也能通过多轮 bootstrap 把长期信息往回传。修正带来的价值估计改善能不能抵消这部分衰减，最终还得看实验。
+
+## 6. 实验里，V-trace 真的让 PPO 学得更好吗？ {#empirical-evidence-does-v-trace-actually-improve-ppo}
+
+到这里，用旧 policy 的 advantage 构造局部 surrogate，我已经能接受了。但我还是想知道，真把后面那段轨迹修正一下，能不能训练出更好的 agent？我最想找的是那种只换 estimator、其他条件尽量保持相同的实验。
+
+### 6.1 直接比较 GAE 和 V-trace {#a-direct-comparison-between-gae-and-v-trace}
+
+我先看了 [Andrychowicz 等人的 on-policy 研究](#ref-estimators)。作者在五个连续控制环境里训练了超过 25 万个 agent，系统地考察了 50 多项算法和实现选择。其中一组实验刚好比较了三种 advantage estimator。
+
+| 估计方法 | 多步信息怎么用 | 显式 off-policy 修正 |
+|---|---|---|
+| N-step return | 固定步长 | 无 |
+| [GAE](#ref-gae) | 对 TD residual 指数加权 | 无 |
+| [V-trace](#ref-impala) | 多步估计中加入 importance weight | 有 |
+
+在这些设置里，GAE 和 V-trace 的表现没有显著差异，二者整体上都优于固定步长的 N-step 方法。作者最后推荐 GAE 作为默认选择。
+
+我的理解很有限定条件。如果我跑的也是这样的 on-policy 控制任务，只凭这组结果，我还没有足够的理由从 GAE 切到 V-trace。异步 worker 落后好几个版本时会怎样，这个实验没有回答。
+
+**图 10　不同 advantage estimator 的实验表现**
+
+![五个连续控制任务中，不同估计方法及其超参数对应的性能第 95 百分位数](../../../posts/asynchronous-rl/estimator-comparison.png)
+
+原图来自 [Andrychowicz 等人](#ref-estimators)的图 40。读图时可以对照 GAE 和 V-trace 两组，注意纵轴的统计量，以及实验采用的 on-policy 训练条件。
+
+同一篇论文还有一个结果引起了我的兴趣。每个 epoch 开始时重新估计 advantage，通常比整轮 [PPO](#ref-ppo) 都沿用最初的估计表现更好。看来 critic 在这一轮里新学到的东西，可能马上就有用。
+
+| 做法 | 实际改变了什么 |
+|---|---|
+| 固定 GAE | 一直使用优化开始前的估计 |
+| 重算 GAE | 用更新后的 critic 刷新估计 |
+| V-trace | 在多步估计中显式考虑采样策略与目标策略的差异 |
+
+重算 GAE 可以改善价值估计的精度。至于后续动作来自哪个分布，重算本身并没有改变它。
+
+### 6.2 GePPO 如何复用过去几轮的数据？ {#geppo-extending-ppo-to-historical-experience-reuse}
+
+更接近我问题的是 NeurIPS 2021 的 [GePPO](#ref-geppo)。普通 PPO 每轮拿到的是
+
+$$
+\mathcal D_k\sim\pi_k,
+$$
+
+GePPO 把训练数据的来源扩展到最近的多个策略。
+
+$$
+\pi_k,\pi_{k-1},\ldots,\pi_{k-M+1}.
+$$
+
+如果对每一批历史数据都直接套用原来的 clipping 区间，那么各批次实际上在围绕不同的旧 policy 做局部更新。GePPO 把它们对齐到本轮开始时的 $\pi_k$。
+
+对 $\pi_{k-i}$ 采到的样本，先定义
+
+$$
+r_{k,i}(\pi)
+=
+\frac{\pi(a|s)}
+{\pi_{k-i}(a|s)}.
+$$
+
+这时 clipping 区间的中心取
+
+$$
+r_{k,i}(\pi_k)
+=
+\frac{\pi_k(a|s)}
+{\pi_{k-i}(a|s)},
+$$
+
+只有这条样本来自当前参考策略，或者两个策略恰好给了这个动作相同的概率时，中心才是 1。写成完整的 surrogate 就是
+
+$$
+L_k^{\mathrm{GePPO}}(\pi)
+=
+\mathbb{E}_{i\sim\nu}
+\mathbb{E}_{(s,a)\sim\pi_{k-i}}
+\left[
+\min
+\left(
+r_{k,i}(\pi)\hat A^{\pi_k},
+\operatorname{clip}
+\left(
+r_{k,i}(\pi),
+r_{k,i}(\pi_k)-\epsilon,
+r_{k,i}(\pi_k)+\epsilon
+\right)
+\hat A^{\pi_k}
+\right)
+\right].
+$$
+
+$\nu$ 决定不同历史策略在混合分布里的权重。我觉得这里最有启发的地方，是区间中心已经把历史上发生过的变化考虑进去了。单纯把几批旧数据拼起来打乱训练，得不到这个性质。
+
+GePPO 还给出了一种 off-policy advantage estimator。用前面的记号写出来，
+
+$$
+\hat A_t
+=
+\sum_{j=0}^{K-1}
+(\gamma\lambda)^j
+\left(
+\prod_{i=1}^{j}c_{t+i}
+\right)
+\delta_{t+j},
+$$
+
+其中
+
+$$
+c_t
+=
+\min\left(
+1,
+\frac{\pi_k(a_t|s_t)}
+{\pi_b(a_t|s_t)}
+\right).
+$$
+
+写成递推式更容易看出细节。
+
+$$
+\hat A_t
+=
+\delta_t+
+\gamma\lambda c_{t+1}\hat A_{t+1}.
+$$
+
+**第一个系数是 $c_{t+1}$。** 在估计 $A(s_t,a_t)$ 的时候，当前动作已经给定了。接下来才需要问，如果后面的动作由目标 policy 选择，结果会怎样？至于当初为什么会采到 $a_t$，actor objective 里还有单独的采样权重。
+
+**图 11　把两种 GAE 的前三项排在一起**
+
+| 估计方法 | 当前残差 | 下一步 | 两步以后 |
+|---|---|---|---|
+| GAE | $\delta_t$ | $\gamma\lambda\delta_{t+1}$ | $(\gamma\lambda)^2\delta_{t+2}$ |
+| 修正后的 GAE | $\delta_t$ | $\gamma\lambda c_{t+1}\delta_{t+1}$ | $(\gamma\lambda)^2c_{t+1}c_{t+2}\delta_{t+2}$ |
+
+先记住第一个系数出现的位置。读到 [IMPACT](#ref-impact) 时我又碰到了它。
+
+### 6.3 GePPO 里的数据到底有多旧？ {#how-stale-was-the-data-in-geppo}
+
+在把 [GePPO](#ref-geppo) 的结果用来讨论异步训练之前，我想先换算一下，最老的那批数据和 learner 之间隔了多少个 optimizer step？
+
+这组配置最多用到最近四个策略版本。算上当前版本，在本轮更新开始时，最老的那批落后三轮。每轮新增 1,024 个样本，clipping 参数为 0.1，作为对照的 PPO 用的是 0.2。每轮 10 个 epoch，每个 epoch 32 个 minibatch。
+
+$$
+10\times32=320
+$$
+
+这是一轮的更新次数。三轮就是
+
+$$
+3\times320=960
+$$
+
+也就是说，本轮还没开始训练，最老的数据就可能已经隔了 960 次 actor 更新。等到真正抽中它的那个 minibatch，中间还得加上本轮已经做过的更新。
+
+这个数字乍一看挺大。可 GePPO 还减小了 clipping 参数，并且用了自适应学习率。每一步到底走了多远，取决于梯度、优化器和这些稳定机制。
+
+### 6.4 早期 PPO 的实验设置能代表今天的机器人训练吗？ {#are-historical-ppo-experiments-representative-of-modern-robotics-rl}
+
+我平时看机器人训练配置时，看到的数字往往很不一样。拿 [Legged Gym](#ref-legged-gym) 的基础配置举例，4,096 个环境各跑 24 步，只要一轮就有 98,304 个样本。
+
+| 配置 | 早期 MuJoCo PPO 示例 | 大规模机器人 PPO 示例 |
+|---|---:|---:|
+| 每轮样本数 | 2,048 | 98,304 |
+| 每个 epoch 的 minibatch 数 | 32 | 4 |
+| Epoch 数 | 10 | 5 |
+| 每轮梯度更新次数 | 320 | 20 |
+| Minibatch 大小 | 64 | 24,576 |
+
+这只是两个例子。前者倾向于从较小的 batch 里多做几轮更新，后者靠大规模并行采样，一次梯度更新就能看到很多数据。
+
+如果两个系统都告诉我 worker 落后了三个版本，换算出来会是
+
+$$
+\begin{aligned}
+\text{Historical configuration:}&\quad 960\text{ steps},\\
+\text{Robotics configuration:}&\quad 60\text{ steps}.
+\end{aligned}
+$$
+
+**版本差描述的是系统进度。** Optimizer step 又多告诉我一件事，模型经过了多少次参数更新。至于策略分布变动了多少，我还得直接量。
+
+比如我会先固定一组状态，测量 behavior 和 proximal policy 之间的 KL。
+
+$$
+D_{\mathrm{KL}}(\pi_b\Vert\pi_p),
+$$
+
+然后看这些样本上的 importance weight 分布。
+
+$$
+w_t=
+\frac{\pi_p(a_t|s_t)}
+{\pi_b(a_t|s_t)}.
+$$
+
+我也会看 effective sample size。
+
+$$
+\mathrm{ESS}
+=
+\frac{\left(\sum_i w_i\right)^2}
+{\sum_i w_i^2}.
+$$
+
+把它除以样本数 $N$，就能比较不同 batch 里权重是否集中到了少数样本上。如果关心时序修正，我还会看任务相关时间尺度上的累计 trace 系数。
+
+**图 12　把两个训练配置换算成同样的单位**
+
+```{=html}
+<div class="pair"><b>每轮更新次数</b><span>PPO 基线 · 320</span><meter min="0" max="320" value="320"></meter><span>Legged Gym · 20</span><meter min="0" max="320" value="20"></meter></div><div class="pair"><b>每个 minibatch 的样本数</b><span>PPO 基线 · 64</span><meter min="0" max="24576" value="64"></meter><span>Legged Gym · 24,576</span><meter min="0" max="24576" value="24576"></meter></div><div class="pair"><b>三轮累计更新次数</b><span>PPO 基线 · 960</span><meter min="0" max="960" value="960"></meter><span>Legged Gym · 60</span><meter min="0" max="960" value="60"></meter></div>
+```
+
+每一对横条用独立的线性刻度。早期配置是 2,048 个样本、10 个 epoch。[Legged Gym 的这版配置](#ref-legged-code)用 5 个 epoch，每个 epoch 4 个 minibatch。图里相差 16 倍的是更新次数，光凭它推不出 KL 的倍数。
+
+这也关系到 [V-trace](#ref-impala) 的收益。策略变化很小时，时序修正可能几乎不起作用。反过来，就算只差一个版本，分布也可能已经变了很多。
+
+### 6.5 现有实验能说明多少？ {#what-does-the-existing-evidence-actually-establish}
+
+[GePPO](#ref-geppo) 在论文的实验里比标准 [PPO](#ref-ppo) 和带自适应学习率的 PPO 更省样本。我愿意把它看成历史数据可以有效复用的证据。至于改善里有多少来自时序修正，我还想看一组单独拿掉修正项的对照实验。
+
+| 我的问题 | 目前能从这些实验里读到什么 |
+|---|---|
+| 常规 on-policy 训练里，GAE 和 V-trace 能表现得差不多吗？ | 可以 |
+| 复用历史数据有收益吗？ | GePPO 的实验里有 |
+| 收益来自时序修正吗？ | 缺少单独的对照 |
+| KL 越大，V-trace 越有用吗？ | 缺少按 KL 系统比较的结果 |
+| 修正会损害长程 credit assignment 吗？ | 权重会衰减，实际性能影响仍待验证 |
+
+一个完整算法跑赢 baseline 后，我最想看的往往就是下一张消融表。因为真正移植到自己的系统里时，我可能只打算用其中一个组件。
+
+## 7. IMPACT 怎样把 PPO 和 IMPALA 放在一起？ {#impact-an-earlier-attempt-to-combine-ppo-and-impala}
+
+我原本把第三个 policy 和 Decoupled PPO 联系在一起。往回翻论文时才发现，Luo 等人在 ICLR 2020 的 [IMPACT](#ref-impact) 里就已经引入了它。要看清两种方法的差别，我觉得最简单的办法是盯住分母。
+
+[IMPALA](#ref-impala) 让采样和学习并行，[PPO](#ref-ppo) 允许同一批样本优化多次。为了把两种收益放在一起，IMPACT 加了独立的 target policy、限制 target 和 worker 比值的机制，以及控制复用次数的 circular buffer。
+
+### 7.1 引入第三个 Policy {#introducing-a-third-policy}
+
+| 策略 | 记号 | 作用 |
+|---|---|---|
+| Worker policy | $\pi_b$ | 产生轨迹 |
+| Target policy | $\pi_p$ | 提供相对稳定的优化参考 |
+| Master policy | $\pi_\theta$ | 接受梯度更新 |
+
+在普通 PPO 里，采样快照也给 clipping 提供参考。拆开以后，不同 worker 可以拿着不同版本采样，learner 仍然能用同一个 target 衡量当前更新。
+
+**图 13　IMPACT 的数据流和权重同步**
+
+| 传递的内容 | 从哪里来 | 到哪里去 |
+|---|---|---|
+| 轨迹和 behavior log probability | Worker V7、V8、V9 | 队列 → circular buffer → learner |
+| 采样权重 | Learner | 按广播周期同步给 worker |
+| 目标权重 | Learner | 按独立周期同步给 target，再用于 actor objective |
+
+### 7.2 直接用 PPO Clipping 会遇到什么？ {#why-standard-ppo-clipping-becomes-problematic}
+
+如果每个 worker 都用自己采样时的概率作分母，得到
+
+$$
+R_{\mathrm{worker}}
+=
+\frac{\pi_\theta(a|s)}
+{\pi_b(a|s)}.
+$$
+
+这个比例会把采样以来的所有变化都算进去。旧数据排队的时候，learner 可能已经走了很远。于是本轮刚开始，某个动作就落在了有利方向的平台区，这次更新还没动它，它的直接梯度就已经是零了。
+
+那干脆都换成同一个 target 呢？
+
+$$
+R_{\mathrm{target}}
+=
+\frac{\pi_\theta(a|s)}
+{\pi_p(a|s)}.
+$$
+
+这样各批数据有了统一的优化参考。可动作是 worker 采的，直接用 target 作分母，采样分布就对不上了。碰到 target 对这个动作给出极小概率时，比例还会突然放大。
+
+### 7.3 Maximal Target-Worker Clipping {#maximal-target-worker-clipping}
+
+[IMPACT](#ref-impact) 的做法是把这两个比例组合起来。
+
+$$
+R_{\mathrm{IMPACT}}
+=
+\frac{\pi_\theta}{\pi_b}
+\min\left(
+\frac{\pi_b}{\pi_p},\rho
+\right),
+$$
+
+所有概率都对应同一个状态和动作，$\rho$ 是截断阈值。把这个式子整理一下，
+
+$$
+\boxed{
+R_{\mathrm{IMPACT}}
+=
+\frac{\pi_\theta}
+{\max(\pi_p,\pi_b/\rho)}
+}.
+$$
+
+我把分母里的 max 理解成给 target 概率设了个下限。平时用 target，太小时就用 $\pi_b/\rho$ 托住。代几个具体的数更直观。
+
+$$
+\pi_b(a|s)=0.5,\qquad
+\pi_p(a|s)=0.01,\qquad
+\pi_\theta(a|s)=0.02.
+$$
+
+分别拿 worker 和 target 作分母，结果是
+
+$$
+R_{\mathrm{worker}}=0.04
+$$
+
+和
+
+$$
+R_{\mathrm{target}}=2.
+$$
+
+取 $\rho=2$，IMPACT 得到
+
+$$
+R_{\mathrm{IMPACT}}
+=
+\frac{0.02}{\max(0.01,0.25)}
+=
+0.08.
+$$
+
+这次真正起作用的分母是 $0.5/2=0.25$。更一般地，
+
+$$
+R_{\mathrm{IMPACT}}
+\leq
+\rho\frac{\pi_\theta}{\pi_b}.
+$$
+
+也就是说，相对原来的 worker ratio，最多能放大 $\rho$ 倍。即便 $\rho=2$，最终的 ratio 也完全可能超过 2。
+
+**图 14　试着调低 target 概率，看看分母什么时候切换**
+
+```{=html}
+<div class="rl-demo" data-figure="14"><p>这里用离散动作的概率举例。连续动作要换成概率密度。</p></div>
+```
+
+接下来还有第二次 clipping。先把常用的 PPO surrogate 记成
+
+$$
+F_\epsilon(R,A)
+=
+\min
+\left(
+RA,
+\operatorname{clip}(R,1-\epsilon,1+\epsilon)A
+\right).
+$$
+
+那么核心 actor 目标可以写成
+
+$$
+L^{\mathrm{IMPACT}}
+=
+\mathbb{E}_{\pi_b}
+\left[
+F_\epsilon(R_{\mathrm{IMPACT}},\hat A)
+\right].
+$$
+
+原方法训练时还用了 KL 正则项。第一次截断改的是送进目标函数的 ratio，第二次 clipping 决定继续沿有利方向更新还能得到多少收益。两者都没有给实际策略分布的变化设下硬上限。
+
+### 7.4 IMPACT 里的 V-trace GAE {#v-trace-gae-in-impact}
+
+[IMPACT](#ref-impact) 也引入了时序修正。用统一的记号，V-trace 风格的 GAE 可以写成
+
+$$
+\hat A_t
+=
+\sum_{k=t}^{t+n-1}
+(\gamma\lambda)^{k-t}
+\left(
+\prod_{j=t}^{k-1}c_j
+\right)
+\rho_k^V\delta_k.
+$$
+
+论文中 trace 系数用的是 target 与 worker 的概率比。这里 $\rho_k^V$ 代表一步 TD residual 上的价值修正权重，和前面 actor 分母里的阈值分开记。先看一段没有中途终止、在末端做 bootstrap 的轨迹，递推式是
+
+$$
+\hat A_t
+=
+\rho_t^V\delta_t
++
+\gamma\lambda c_t\hat A_{t+1}.
+$$
+
+再把 [GePPO](#ref-geppo) 的式子拿回来。
+
+$$
+\hat A_t^{\mathrm{GePPO}}
+=
+\delta_t+
+\gamma\lambda c_{t+1}
+\hat A_{t+1}^{\mathrm{GePPO}}.
+$$
+
+这就是前面我让大家留意的下标。一个从 $t$ 就开始乘，另一个到 $t+1$ 才乘。估计状态价值时，要对当前动作取平均。估计给定动作的 advantage 时，当前动作已经确定，后面怎么走才是待估计的部分。
+
+所以看到 actor 里有一个 ratio，advantage 里又有一个，我会先查清楚后者在估计什么、哪里截断、当前动作的权重放在哪儿。单凭系数出现两次，还不足以断定重复修正了。
+
+### 7.5 用 Circular Buffer 控制复用 {#circular-buffer-and-controlled-experience-reuse}
+
+[IMPACT](#ref-impact) 的 circular buffer 有两个参数。$N$ 是同时保留的 batch 数，$K$ 是每批允许使用的次数。learner 轮流取数据，worker 继续采样。这样就能多次利用样本，又不用等所有 worker 一起交齐数据再开下一轮。
+
+**图 15　四个槽位，每批用两次**
+
+```{=html}
+<div class="rl-demo" data-figure="15"><p>示意 buffer 有四个槽位。每批用两次，额度用完后再取新数据替换。</p></noscript></div>
+```
+
+我会把复用次数和数据有多旧分开量。一个很慢的 worker 送来的数据，第一次用就可能已经很旧。进了 buffer 之后，还要等前面的 batch 用完。队列长度、广播频率和真实的分布差异都值得看。
+
+复用时还可以缓存 target 的输出，省下重复的前向计算。这里要特别记住缓存来自哪个快照。全局 target 刷新后，老缓存里的概率仍然属于之前的版本。
+
+### 7.6 我从消融实验里读到了什么？ {#empirical-findings-and-ablation-studies}
+
+我喜欢 [IMPACT](#ref-impact) 这篇论文的一点，是它真的把几个看似合理的分母放到了一起比较。它还改了 target 的同步周期和数据复用次数，观察各自在训练里起什么作用。
+
+连续控制实验里，训练 batch 比前面早期的 MuJoCo 配置大得多，复用次数也不少。对我来说，这让它在工程上更接近今天的大 batch 分布式训练。
+
+**图 16　从 IMPALA 一步步加到 IMPACT**
+
+![比较不同 actor ratio 和 target 同步频率的消融实验](../../../posts/asynchronous-rl/impact-ratios.png)
+
+![依次加入 PPO 目标、经验回放和 target-worker clipping 后，平均回报随训练秒数的变化](../../../posts/asynchronous-rl/impact-components.png)
+
+原图来自 [Luo 等人](#ref-impact)的图 3 和图 9。第二张图的横轴是实际时间，单位为秒。下表参数来自附录 B 的表 2，同步周期的基准另见论文第 4.1 节。
+
+| 训练 batch | 槽位数 | 每批使用次数 | 同步频率实验的基准 | 学习率 | PPO clip |
+|---:|---:|---:|---|---:|---:|
+| 32,768 | 16 | 20 | 每 $NK$ 个 learner step | 0.0003 | 0.4 |
+
+这些结果支持稳定参考点和限制 ratio 放大这两个设计。但我最初的问题还在，固定 actor objective 和数据复用方式，单独把 V-trace 换成普通 GAE，会损失多少？这些消融没有给出独立的答案。
+
+## 8. Decoupled PPO 把采样修正和更新约束拆开了 {#decoupled-ppo-separating-importance-sampling-from-proximal-constraints}
+
+我喜欢 [Decoupled PPO](#ref-decoupled-ppo) 的原因，是它让我能对一条样本分开问两个问题。这个动作是谁采的？我希望这次更新离谁近一点？普通 PPO 里，我可以两次都指向同一个快照。
+
+Hilton、Cobbe 和 Schulman 在 NeurIPS 2022 提出这个想法时，出发点其实是 batch size。像我这样从 policy lag 一路读过来，很容易忽略这一点。
+
+### 8.1 最初的问题是 Batch Size Invariance {#the-original-motivation-batch-size-invariance}
+
+改变 batch size 后，很多优化问题可以通过调整学习率等超参数，让训练轨迹尽量接近。到了策略优化里，还有一个时间尺度跟着变了。
+
+在 [PPO](#ref-ppo) 里，什么时候收完一批数据，通常也决定了什么时候刷新 clipping 的参考策略。改变每轮样本数，即便学习率调得合适，learner 在同一个参考点附近走了多少步也可能发生变化。
+
+Behavior policy 负责回答数据从哪儿来，proximal policy 负责控制局部更新。既然这两件事有各自的时间尺度，我为什么非要同时刷新它们？
+
+**图 17　旧快照承担的两个角色**
+
+| Actor objective | 采样分母 | Clipping 参考 |
+|---|---|---|
+| PPO | Behavior policy | 同一份快照 |
+| Decoupled PPO | Behavior policy | 独立的 proximal policy |
+
+### 8.2 拆开两个 Ratio {#decoupling-the-two-ratios}
+
+从 behavior 到 proximal 的采样权重记为
+
+$$
+w_t=
+\frac{\pi_p(a_t|s_t)}
+{\pi_b(a_t|s_t)}
+$$
+
+从 proximal 到当前 policy 的优化比例记为
+
+$$
+r_t=
+\frac{\pi_\theta(a_t|s_t)}
+{\pi_p(a_t|s_t)}.
+$$
+
+[Decoupled PPO](#ref-decoupled-ppo) 的目标于是写成
+
+$$
+\boxed{
+L^{\mathrm{DPPO}}
+=
+\mathbb{E}_{\pi_b}
+\left[
+w_t
+\min
+\left(
+r_t\hat A_t,
+\operatorname{clip}
+(r_t,1-\epsilon,1+\epsilon)\hat A_t
+\right)
+\right]
+}.
+$$
+
+我会特别留意 $w_t$ 的位置。它在 clipping 外面，决定样本贡献多大。落不落进平台区则由 $r_t$ 决定。
+
+Clipping 没有生效时，两者乘起来正好是
+
+$$
+w_t r_t
+=
+\frac{\pi_p}{\pi_b}
+\frac{\pi_\theta}{\pi_p}
+=
+\frac{\pi_\theta}{\pi_b}.
+$$
+
+所以仍然能恢复原来的动作采样比。而触发 clipping 的依据只剩
+
+$$
+\frac{\pi_\theta}{\pi_p}.
+$$
+
+历史上 behavior 和 proximal 已经偏离了多少，仍会影响样本权重，但不会光凭这段历史变化就让更新提前饱和。对异步数据来说，这一点很有吸引力。
+
+### 8.3 Proximal Policy 多久更新一次？ {#how-should-the-proximal-policy-be-updated}
+
+可以每隔固定步数复制一次 learner 的参数，也可以像原论文那样考虑指数加权移动平均（EWMA）。
+
+$$
+\theta_{p,k+1}
+=
+\beta\theta_{p,k}
++
+(1-\beta)\theta_k.
+$$
+
+相应的参考策略就是
+
+$$
+\pi_p=\pi_{\theta_p}.
+$$
+
+有了 EWMA，我就可以单独调参考点跟随 learner 的速度，不用把它绑在每次 rollout 结束的时刻。原论文讨论了这个时间尺度跟 batch size 和优化过程的关系。
+
+**图 18　固定周期快照和 EWMA 怎么跟随 learner？**
+
+```{=html}
+<div class="rl-demo" data-figure="18"><p>这里画的是一个假想的标量参数。参数距离无法直接换算成策略的 KL。</p></div>
+```
+
+### 8.4 拆开以后，Advantage 算谁的？ {#what-happens-to-advantage-estimation-after-decoupling}
+
+这时还有个问题让我停了下来。标准 [PPO](#ref-ppo) 里，
+
+$$
+\pi_b=\pi_p
+$$
+
+采样策略恰好也是局部改进的参考策略。拆开之后，
+
+$$
+\pi_b\neq\pi_p.
+$$
+
+如果我想相对 proximal policy 做局部改进，按 performance difference lemma，我自然会想到
+
+$$
+A^{\pi_p}(s,a).
+$$
+
+可如果在 behavior 采到的轨迹上直接跑普通 GAE，得到的量可能更接近
+
+$$
+A^{\pi_b}(s,a),
+$$
+
+也可能混合了 behavior 的后续动作和另一个 critic 提供的 bootstrap 估计。外面的权重
+
+$$
+\frac{\pi_p(a_t|s_t)}
+{\pi_b(a_t|s_t)}
+$$
+
+只重新分配了给定状态下当前动作的概率。未来动作的分布、之前走到这个状态的概率，都需要另外考虑。
+
+这也是我想试时序修正的原因。不过 proximal policy 也可以只用来约束优化。究竟该不该估计 $A^{\pi_p}$，还得看完整目标怎么定义。仅凭把两个 policy 拆开，还推不出 advantage 一定要跟着谁走。
+
+**图 19　拆开之后多出来的选择**
+
+| 方法 | 谁采样 | 谁约束更新 | Advantage 参考 |
+|---|---|---|---|
+| 标准 PPO | Behavior | Behavior | Behavior |
+| Decoupled PPO | Behavior | Proximal | 随估计目标而定，可以另选 |
+
+### 8.5 用同一套记号比较三种 Actor Objective {#a-unified-mathematical-comparison-standard-ppo-impact-and-decoupled-ppo}
+
+把历史偏移和本轮变化分别记成
+
+$$
+w=\frac{\pi_p}{\pi_b},
+\qquad
+r=\frac{\pi_\theta}{\pi_p}.
+$$
+
+把 clipped surrogate 简写成
+
+$$
+F_\epsilon(r,A)
+=
+\min\left(
+rA,
+\operatorname{clip}(r,1-\epsilon,1+\epsilon)A
+\right).
+$$
+
+三个目标就可以排在一起了。
+
+| 算法 | 单个样本的 actor surrogate |
+|---|---|
+| [PPO](#ref-ppo) | $F_\epsilon(wr,A)$ |
+| [IMPACT](#ref-impact) | $F_\epsilon(r\min(1,\rho w),A)$ |
+| [Decoupled PPO](#ref-decoupled-ppo) | $wF_\epsilon(r,A)$ |
+
+PPO 把整段变化都放进 clipping。这里把乘积拆开只是为了比较，标准实现并不需要额外的 proximal 网络。IMPACT 会先修改比例，Decoupled PPO 则把历史权重提到了外面。
+
+具体看 IMPACT。当
+
+$$
+w\geq\frac{1}{\rho},
+$$
+
+它使用的比例就是
+
+$$
+R_{\mathrm{IMPACT}}=r.
+$$
+
+而当
+
+$$
+w<\frac{1}{\rho},
+$$
+
+比例变成
+
+$$
+R_{\mathrm{IMPACT}}=\rho wr.
+$$
+
+所以 behavior ratio 在第二种情况里限制放大倍数。Decoupled PPO 会在两种情况下始终保留外面的 $w$。
+
+### 8.6 同一个样本，梯度会差多少？ {#comparing-the-gradient-dynamics}
+
+拿一个正 advantage 的样本，
+
+$$
+A=1,
+$$
+
+假设
+
+$$
+w=1.5,\qquad r=1.1.
+$$
+
+再设
+
+$$
+\epsilon=0.2,\qquad\rho=2.
+$$
+
+标准 [PPO](#ref-ppo) 用的是
+
+$$
+wr=1.65,
+$$
+
+它超过了 1.2 的上界，所以这个样本对当前 log probability 的直接梯度为零。
+
+[IMPACT](#ref-impact) 用的是
+
+$$
+r\min(1,\rho w)=1.1,
+$$
+
+它还在有效区间内。[Decoupled PPO](#ref-decoupled-ppo) 用来判断 clipping 的同样是
+
+$$
+r=1.1,
+$$
+
+但外面还乘着 1.5。把结果列出来就很清楚了。
+
+| 算法 | 控制 clipping 的比例 | 对 log probability 的梯度系数 |
+|---|---:|---:|
+| 标准 PPO | 1.65 | 0 |
+| IMPACT | 1.10 | 1.10 |
+| Decoupled PPO | 1.10 | 1.65 |
+
+后两种方法都让这条数据继续提供梯度，只是给它的分量不同。可以在下面把 advantage 调成负的，再试试很小的 $w$。
+
+**图 20　同一组输入下的三种目标和梯度**
+
+```{=html}
+<div class="rl-demo" data-figure="20"><p>这里只算 actor 的直接贡献，暂时忽略熵、价值损失、KL 惩罚和共享网络带来的梯度。</p></div>
+```
+
+保留原始采样比的好处是解释直接，代价是很大的权重仍然会影响梯度。IMPACT 通过改变估计量限制某些比值的放大。再强调一次，它约束的是相对 worker ratio 的放大倍数。
+
+| 维度 | 标准 PPO | IMPACT | Decoupled PPO |
+|---|---|---|---|
+| 独立参考策略 | 无 | 有 | 有 |
+| Clipping 参考 | Behavior | 修正后的 target | Proximal |
+| 历史权重 | 在 clipping 内 | 改写 ratio | 在 clipping 外 |
+| 旧数据提前饱和 | 可能 | 部分情形可缓解 | 部分情形可缓解 |
+| 时序修正 | 未规定 | 原框架包含 | 未规定 |
+| 复用方式 | 迭代内多轮 | Circular buffer | 未规定 |
+| 参考点刷新 | Rollout 边界 | 定期同步 | 独立控制 |
+
+我个人觉得 Decoupled PPO 的式子更好理解。可真要比较完整系统，还要把 critic、正则项、数据复用和同步节奏都考虑进去。单看这一行公式，我还猜不出哪一个会赢。
+
+## 9. Decoupled PPO 已经是 RL 里的常规做法了吗？ {#is-decoupled-ppo-really-an-established-rl-technique}
+
+第一次读到 [Decoupled PPO](#ref-decoupled-ppo) 时，我的直觉是，大家用旧数据训练 PPO，应该早就这么做了吧？两个参考策略分工这么自然。可当我想找一些机器人训练里的实际用例时，发现这个问题没那么容易回答。
+
+这篇论文有很清楚的动机，也在自己的实验里展示了收益。可如果把它当作一个独立算法去找教程，能找到的材料远少于 PPO、SAC。这也是我回头翻早期异步 RL 论文的原因之一。
+
+当然，教程数量说明不了算法的好坏。如果大部分训练配置很少遇到这个问题，专门解决它的技术就可能一直只出现在一部分系统里。
+
+| 方法 | 我读这项工作时最关注的地方 |
+|---|---|
+| [IMPALA](#ref-impala) | 分布式 Actor-Critic 和时序修正 |
+| [IMPACT](#ref-impact) | 异步 PPO 式优化和可控的数据复用 |
+| [Sample Factory](#ref-sample-factory) | 高吞吐异步训练基础设施 |
+| APPO 的不同实现 | 工程中怎么组合异步采样和 PPO |
+| [GePPO](#ref-geppo) | 使用历史样本的广义近端优化 |
+| Decoupled PPO | 独立选择采样参考和优化参考 |
+
+异步系统可以用普通 PPO clipping、V-trace Actor-Critic、IMPACT、Decoupled PPO，或其他带 importance weight 的 policy gradient。反过来，同步系统也可以用 Decoupled PPO。最初的 batch size invariance 问题在单个 learner 上就成立。
+
+后来我发现，说一项技术“成熟”，我其实在问三件事。
+
+- **理论上**，设计背后的数学动机清楚吗？
+- **实验上**，在我关心的任务和训练条件下验证得够充分吗？
+- **工程上**，实际系统里有多少人在用？
+
+第一点我觉得相当清楚。近来的异步 LLM 训练系统里也能看到实际采用它的例子。但要说它已经成了传统连续控制和机器人 RL 的标准做法，我看到的公开证据还不够。
+
+## 10. LLM 时代的异步 RL {#modern-developments-asynchronous-rl-in-the-llm-era}
+
+读过前面的工作，再看一个新的 LLM 训练系统报告吞吐量提升，我会先去找一个细节：这些样本到达 learner 时，究竟有多旧？
+
+自回归生成很贵，同一批里每个回答的长度又很不一样。同步训练时，一条特别长的回答就可能让 learner 等上一阵子。这给生成和训练的重叠留下了空间。但模型一大，多一次 forward、频繁同步一次权重，也都要付出实实在在的成本。
+
+### 10.1 AReaL 如何管理 Staleness？ {#areal-staleness-aware-asynchronous-training}
+
+[AReaL](#ref-areal) 是 NeurIPS 2025 的一项语言推理训练工作。它把生成和训练分开，learner 可以用手里已经就绪的数据开始更新，worker 同时继续生成。
+
+我觉得值得借鉴的是它同时管两件事。调度器限制允许提前生成多少数据，优化器则用基于 [Decoupled PPO](#ref-decoupled-ppo) 的目标来处理已经有些旧的样本。
+
+为什么两件都要做？当 behavior 和 learner 差得太远，重要动作可能很少被采到，少数大权重会主导梯度，访问到的状态也会变。再精巧的加权办法都很难凭空补出那些没见过的样本。
+
+**图 21　以两个版本的窗口为例**
+
+| Learner 版本 | 训练 | 生成 |
+|---|---|---|
+| V7 | 用就绪样本更新 | 一条轨迹在 V7 下开始 |
+| V8 | 处理下一批 | V7 的轨迹落后一个版本 |
+| V9 | 等待足够样本后继续更新 | 新请求能否开始取决于可用额度 |
+
+这里只用版本号示意窗口。调度器如何根据已提交的工作和训练进度计算容量，可以看 [AReaL 的实现](#ref-areal-code)。
+
+论文在语言推理任务上报告了明显的提速，具体幅度随模型、负载和系统配置变化。我更想带走的想法是，把数据新鲜度当成可以主动调节的系统变量。
+
+### 10.2 A-3PO 能省掉一次 Forward 吗？ {#a-3po-approximating-the-proximal-policy}
+
+拆开 proximal policy 后，同一个动作就需要三份概率。Behavior 的概率生成时可以记下来，当前概率在训练 forward 时就有。唯独 proximal 的概率，可能得为它再跑一次模型。
+
+对一个小型控制网络，这笔开销也许不值一提。换成几十亿参数的语言模型，我就会想，有没有精度足够、成本更低的近似？
+
+[A-3PO](#ref-a3po) 尝试根据 staleness，在 behavior 和当前 policy 的 log probability 之间做插值，估计 proximal log probability。直觉是，如果这份估计能提供足够好的局部参考，就有机会省掉一次完整的前向计算。
+
+**图 22　两种方法分别在哪一步付出计算成本？**
+
+| 阶段 | 显式求值 | A-3PO |
+|---|---|---|
+| 生成 | 记录 behavior 概率 | 记录 behavior 概率 |
+| 训练 | 当前模型 forward | 当前模型 forward |
+| 构造参考点 | 额外一次 proximal forward | 根据版本差和两端的 log probability 近似 |
+
+我最想看的误差，是有多少样本因为这个近似跨过了 clipping 边界。一点点数值误差如果恰好改变了梯度有没有饱和，影响就可能很大。策略变化很不线性时，插值还能有多准？省掉的 forward 又占总训练时间的多少？回到小网络上，这几件事值得重新算一遍。
+
+### 10.3 版本完全相同，为什么还会 Off-Policy？ {#traininginference-mismatch-off-policyness-without-version-lag}
+
+前面我一直拿版本号代指 policy。假设拿同一份 checkpoint，分别交给推理引擎和训练引擎，对同一个上下文的同一个 token 算概率。两边给的数，真会一样吗？
+
+浮点精度、算子实现、量化路径都有可能让结果出现差异。即使参数名义上都是 $\theta$，仍有可能
+
+$$
+\pi_\theta^{\mathrm{rollout}}
+\neq
+\pi_\theta^{\mathrm{training}},
+$$
+
+在 LLM 系统里，生成通常交给专门优化过的推理后端，梯度则由另一套分布式训练框架计算。[Yao 等人关于 rollout–training mismatch 的研究](#ref-mismatch)展示了这种差异对训练的影响。
+
+一种做法是 truncated importance sampling。记实际采样概率为 $\mu$，训练引擎算出的概率为 $\pi$，先取
+
+$$
+w_t=
+\frac{\pi(a_t|s_t)}
+{\mu(a_t|s_t)}.
+$$
+
+再给它设个上限。
+
+$$
+\tilde w_t=\min(\bar w,w_t).
+$$
+
+这样可以减轻数值差异的影响，避免少数极端比例主导更新，代价是引入偏差。
+
+为了排查方便，我喜欢在两端之间多插入一次求值。记 rollout 用的参数为 $\theta_b$，当前训练参数为 $\theta$。让训练引擎也用 $\theta_b$ 算一次，再把这一项加上、减掉。
+
+$$
+\begin{aligned}
+&\log\pi_\theta^{\mathrm{train}}(a|s)
+-\log\pi_{\theta_b}^{\mathrm{rollout}}(a|s)\\
+&=
+\underbrace{
+\log\pi_\theta^{\mathrm{train}}(a|s)
+-\log\pi_{\theta_b}^{\mathrm{train}}(a|s)
+}_{\text{Parameter-version mismatch}}\\
+&\quad+
+\underbrace{
+\log\pi_{\theta_b}^{\mathrm{train}}(a|s)
+-\log\pi_{\theta_b}^{\mathrm{rollout}}(a|s)
+}_{\text{Execution-engine mismatch}}.
+\end{aligned}
+$$
+
+只要是同一组状态和动作、概率的定义也一致，这就是精确的代数恒等式。刷新 worker 权重可以让第一项归零，第二项却可能还在。把两套引擎的数值对齐，也没解决权重更新滞后的问题。
+
+**图 23　同一个动作，做三次求值**
+
+| 要分离的差异 | 起点 | 终点 |
+|---|---|---|
+| 执行引擎 | Rollout V7 | 训练引擎 V7 |
+| 参数版本 | 训练引擎 V7 | 训练引擎 V10 |
+| 总差异 | Rollout V7 | 训练引擎 V10 |
+
+只要推理和训练走不同的数值路径，其他任务也会碰到这个问题。换我排查，我会在调权重同步周期之前，先固定 checkpoint 和 token，对一下两边的 log probability。
+
+### 10.4 PipelineRL 在生成过程中更新权重 {#pipelinerl-reducing-staleness-at-its-source}
+
+[PipelineRL](#ref-pipelinerl) 换了个切入点。既然数据太旧了会让估计变难，能不能让送到 learner 的数据本身更新鲜一点？团队的[技术博客](#ref-pipeline-blog)也讲了这套实现。
+
+它的关键是 in-flight weight synchronization。生成长序列的过程中，推理引擎可以在合适的边界接收新权重。这样一条长回答还没生成完，后面的 token 就有机会用上更新的 policy。
+
+这给我带来了一个新问题。一条轨迹中途换了几次 policy，该怎么写它的采样概率？记每一步真正使用的条件策略为 $\mu_t$，
+
+$$
+a_t\sim\mu_t(\cdot|s_t),
+$$
+
+允许 $\mu_t$ 随时间变化。对应的轨迹概率可以写成
+
+$$
+p_\mu(\tau)
+=
+p(s_0)
+\prod_{t=0}^{T-1}
+\mu_t(a_t|s_t)
+P(s_{t+1}|s_t,a_t).
+$$
+
+在初始状态分布和环境转移机制相同、支撑集满足要求的条件下，对固定目标策略的轨迹 likelihood ratio 就是
+
+$$
+W(\tau)
+=
+\prod_{t=0}^{T-1}
+\frac{\pi(a_t|s_t)}
+{\mu_t(a_t|s_t)}.
+$$
+
+这段推导并没有要求整条轨迹从头到尾由同一个 policy 生成。真正需要的是每一步采样时实际的条件概率。因此我会逐步记录 behavior log probability。只给整条轨迹贴一个版本号，就丢掉了中途更新的信息。
+
+**图 24　同一条长轨迹，中途同步权重会发生什么？**
+
+```{=html}
+<div class="rl-demo" data-figure="24"><p>图中的 token 边界仅作示意。生成同一段回答时，也可以中途切换采样策略。</p></noscript></div>
+```
+
+如果能用较低的系统成本减少 lag，我会优先试这个方向。至于剩下的差异还需不需要修正，可以在新鲜度改善之后再测。
+
+### 10.5 LlamaRL 里的另一种优化思路 {#llamarl-an-alternative-optimization-perspective}
+
+[LlamaRL](#ref-llamarl) 里的 AIPO（Asynchronous Importance-weighted Policy Optimization）让我又回头看了一遍“截断”这个词。直接限制 importance weight 的大小，也能控制旧样本的影响。把这类更新抽象成单步梯度，可以写成
+
+$$
+g_t
+=
+\operatorname{stopgrad}(\tilde w_t\hat A_t)
+\nabla_\theta
+\log\pi_\theta(a_t|s_t).
+$$
+
+Wu 等人把它对生成的 token 求和。用论文里的记号，
+
+$$
+\sum_{t=1}^{T}\min\!\left(\rho,\frac{\pi_\theta(y_t\mid x,y_{<t})}{\mu(y_t\mid x,y_{<t})}\right)
+ A(x,y_{1:t})\,\nabla_\theta\log\pi_\theta(y_t\mid x,y_{<t}).
+$$
+
+Ratio 和 advantage 在这里是 score gradient 的系数。论文还讨论了在 reward 里加入相对参考策略的 KL 正则。他们在 8B 推理实验中用同一估计器的同步 on-policy 版本作对照，同步基线省去了采样修正。[LlamaRL 原文](#ref-llamarl)
+
+[PPO](#ref-ppo) 看 advantage 的正负。一个样本沿有利方向走得足够远，就可能进入平台区。AIPO 在这里限制的是采样权重的大小。即便权重触顶，只要 advantage 和 score gradient 仍然非零，这个样本就可以继续推动更新。
+
+这样一来，更多旧样本可能继续起作用。相应地，稳定性就更依赖截断阈值、学习率、数据新鲜度以及其他正则机制。
+
+### 10.6 哪些想法能带回连续控制？ {#what-transfers-beyond-llm-reinforcement-learning}
+
+| 做法 | 适用范围 | 我会先检查什么 |
+|---|---|---|
+| 独立 proximal 参考 | 较广 | 参考策略的更新节奏 |
+| 显式 importance weighting | 较广 | 权重方差 |
+| 限制 staleness | 较广 | 版本差与实际分布差异的关系 |
+| 轨迹中途同步权重 | 较广 | 能否记录每一步的真实采样概率 |
+| 引擎数值偏差修正 | 较广 | 同一份权重的实际误差 |
+| 近似 proximal forward | 取决于计算负载 | 精确求值的成本 |
+| 长序列生成调度 | 高度依赖负载 | 不同 rollout 的耗时差异 |
+| 不用 critic 的组内相对优化 | 取决于任务 | 密集奖励下如何估计价值 |
+
+语言生成里，经常整段回答只拿到一个结果，逐 token 生成很贵，有些算法也不需要传统的状态价值 critic。连续控制里，我更常碰到的是密集奖励、需要学习的价值函数、bootstrap，以及一长串会改变环境状态的决策。
+
+这两个领域都在做序列决策，可奖励结构、环境动力学、计算瓶颈和价值估计的要求都可能不同。读 LLM 论文时我愿意借用它们提出的问题和解决思路。至于在机器人上能提多少速、能不能学得更好，还得在对应的任务上重新量。
+
+**图 25　按问题重新整理这些工作**
+
+| 问题 | 相关的早期思路 | 近期工作 |
+|---|---|---|
+| 旧样本和优化参考 | PPO、GePPO、Decoupled PPO | [AReaL](#ref-areal) |
+| 参考策略的求值开销 | Decoupled PPO | [A-3PO](#ref-a3po) |
+| 两个引擎算出的分布不同 | Importance sampling | [Rollout–training mismatch](#ref-mismatch) |
+| 怎样让数据更新鲜 | IMPALA、IMPACT | [PipelineRL](#ref-pipelinerl) |
+| 怎样限制旧动作的影响 | 截断 policy gradient 权重 | [LlamaRL / AIPO](#ref-llamarl) |
+
+这是我按技术问题整理的联系。表里的对应关系只表示思路相通。
+
+## 11. 把 Policy Mismatch 拆开看 {#a-unified-view-of-policy-mismatch}
+
+最开始我问的是，一批数据到底旧到什么程度就不能用了？现在我更想先问一句，**拿这批数据，我到底想估计什么？** 给一个动作加权、估计之后的回报、让更新留在参考策略附近，各自需要的信息都不一样。
+
+### 11.1 我会分开检查的六件事 {#not-all-policy-mismatches-are-the-same}
+
+**1. 动作分布的差异**
+
+采样时动作来自 $\mu$，想估计的期望却对应 $\pi$。最基本的动作级修正是
+
+$$
+\frac{\pi(a_t|s_t)}
+{\mu(a_t|s_t)}.
+$$
+
+在支撑集满足要求时，这一步修正给定状态下的动作分布。至于为什么会来到这个状态，还要另外看。
+
+**2. 优化过程中的漂移**
+
+反复更新可能让 learner 离局部 surrogate 的参考点越来越远。Proximal clipping、信赖域、KL 正则和独立 target 都能从不同角度限制漂移。它们首先解决的是优化稳定性。
+
+**3. 后续轨迹的差异**
+
+历史轨迹里未来的动作也来自 behavior policy。这会影响 return、value 和 advantage 的估计。[V-trace](#ref-impala) 一类多步估计器用截断权重和 bootstrap 处理这段差异。
+
+**4. 状态访问分布的差异**
+
+两个 policy 往往会把系统带到不同的状态。我觉得下面这个等式最能说明为什么只看动作 ratio 容易漏掉问题。
+
+$$
+\mathbb{E}_{s\sim d^\mu}
+\mathbb{E}_{a\sim\mu}
+\left[
+\frac{\pi(a|s)}{\mu(a|s)}f(s,a)
+\right]
+=
+\mathbb{E}_{s\sim d^\mu}
+\mathbb{E}_{a\sim\pi}
+[f(s,a)],
+$$
+
+右边最外层依然是 $d^\mu$。而我可能真正想算的是
+
+$$
+\mathbb{E}_{s\sim d^\pi}
+\mathbb{E}_{a\sim\pi}
+[f(s,a)].
+$$
+
+要补上这一层，还需要合适的状态占用比，或者其他能处理状态分布差异的方法。标准 [PPO](#ref-ppo)、[IMPACT](#ref-impact) 和 [Decoupled PPO](#ref-decoupled-ppo) 的 actor 目标都没有自动完成这件事。
+
+**5. 执行引擎的差异**
+
+同一份参数在不同后端也可能产生不同的动作概率。我会先检查数值路径，记录真正用于采样的概率，再判断是否需要额外的 importance weighting。
+
+**6. 数据新鲜度**
+
+慢 worker、异步队列和反复复用都可能拉大差距。同步权重、限制队列、调整调度和控制复用次数，可以在样本到达优化器之前就减少一部分偏差。
+
+这六件事之间会相互影响。新鲜度和执行差异可以引起分布变化，优化漂移描述的是策略怎么变，动作、未来轨迹和状态分布则描述了估计会在哪些地方受到影响。我把它们拆开，是因为排查时需要看的量不同。
+
+**图 26　从问题来源追到可行的处理方式**
+
+| 来源 | 学习时的后果 | 可以尝试的处理 |
+|---|---|---|
+| 反复优化 | 局部参考点离得太远 | Proximal clipping、KL 控制 |
+| 排队和复用 | 动作与后续轨迹分布偏移 | Importance weighting、V-trace、修正的 GAE |
+| 排队和复用 | 状态访问分布变化 | 更新鲜的采样、状态占用修正 |
+| 数值实现差异 | 动作概率对不上 | 对齐执行路径、记录采样概率 |
+| 权重同步滞后 | 多种差异一起增长 | 限制队列和刷新权重 |
+
+### 11.2 把算法放在同一张表里 {#a-unified-algorithm-comparison}
+
+**表 27　Actor 目标、时序修正和数据复用**
+
+| 算法 | 近端优化 | 动作级修正 | 时序修正 | 数据复用 |
+|---|---|---|---|---|
+| [PPO](#ref-ppo) | 相对 behavior 做 clipping | 比例放在 clipped surrogate 内 | 常用普通 GAE | 迭代内多个 epoch |
+| [IMPALA](#ref-impala) | 没有 PPO 式 clipping | 截断权重 | V-trace | 主要面向流式消费 |
+| [IMPACT](#ref-impact) | 独立 target 和修正比例 | Target-worker 截断 | V-trace 式估计 | Circular buffer |
+| [GePPO](#ref-geppo) | 围绕当前参考点广义 clipping | 历史策略比 | 修正的 GAE | 多个历史版本 |
+| [Decoupled PPO](#ref-decoupled-ppo) | 独立 proximal clipping | 外部 importance weight | 未规定 | 未规定 |
+| [AIPO](#ref-llamarl) | Actor 梯度里没有独立近端参考 | Token 权重设上限 | 该梯度形式未规定 | 支持异步训练 |
+
+同样叫异步 PPO，有的工作主要解决更新稳定性，有的要从旧轨迹里估计目标策略价值，还有的改变了样本从生成到用完的整个过程。比较实验前，我会先看看表里究竟有哪几列同时变了。
+
+### 11.3 我自己最后记下了什么？ {#what-im-taking-away}
+
+**第一，PPO 和 IMPALA 可以放在一起读。** 一个从复用样本入手，一个从并行执行入手。两边都会碰到 behavior 和 learner 的差异，最后优化的数学目标却不同。
+
+**第二，PPO 不必在每次更新后都改用最新 policy 的 advantage。** 局部策略改进有理由使用旧策略的 advantage。我更担心的是状态访问的近似、advantage 估计误差，以及 policy 一口气走得太远。
+
+**第三，时序修正有理论依据，收益取决于训练条件。** 在常规连续控制实验里，[GAE](#ref-gae) 和 V-trace 可以表现得很接近。我还没看到一条普遍适用的分界线，能告诉我 KL 到多少就必须切换估计器。
+
+**第四，要把修正的代价也算进去。** 截断权重会改变远处 TD residual 直接传回来的强度，但 critic 还能借助 bootstrap 逐步传播长期信息。哪些任务受益，哪些任务吃亏，我想看实验。
+
+**第五，IMPACT 很早就把几个关键问题放在了一起。** 独立 target、可控复用、不同的同步周期，在 2020 年的工作里就能看到。Decoupled PPO 后来把采样权重和 clipping 的角色分得更清楚。两个目标给出的梯度不同，偏差和方差的取舍也不同。
+
+**第六，版本号还不够。** 相同的版本差可以对应完全不同的更新次数，相同的更新次数又可以产生很不一样的策略变化。我要一起看 KL、importance ratio 的分布、ESS 和累计 trace 系数。
+
+**最后，很多优化问题可以提前在系统里减轻。** 如果调整采样调度、队列或者同步方式就能显著减少偏差，我会先算算这笔成本，再决定要不要引入更复杂的估计器。
+
+| 最开始的问题 | 我目前的判断 |
+|---|---|
+| PPO 用旧 policy 的 advantage 是错的吗？ | 局部策略改进本来就用到了它。 |
+| 在同步连续控制里，V-trace 稳定优于 GAE 吗？ | 前面的大规模研究没发现显著优势。 |
+| 异步 PPO 一定要用 V-trace 吗？ | 还得看实际的策略差异和任务。 |
+| GePPO 和 IMPACT 单独测出了 V-trace 的贡献吗？ | 我在这些实验里没找到专门的对照。 |
+| Decoupled PPO 解决了未来轨迹的偏差吗？ | 它拆开的是动作采样和近端约束，时序估计要另选。 |
+| 它完整修正了状态访问分布吗？ | 没有。 |
+| IMPACT 的 actor 目标更好吗？ | 需要控制其他变量后直接比较。 |
+| 单看版本差够吗？ | 还得看策略分布。 |
+| 截断会削弱远处 TD residual 的直接贡献吗？ | 在前面讨论的 trace 形式下会。 |
+| 所以长期学习表现一定更差吗？ | 未必，最终结果还取决于 critic 和任务。 |
+| Decoupled PPO 已经是机器人 RL 的标准做法了吗？ | 目前我看到的公开采用证据还不够。 |
+
+如果明天要我排查一次异步 PPO 训练，我会先拿一批数据，问三个问题。动作是谁采的？现在 learner 给它们的 log probability 差了多少？我希望这批 advantage 描述的又是哪个 policy？
+
+答案会改变我第一步做什么。队列里如果堆满了旧 rollout，我会先看调度和权重同步。如果动作 ratio 看起来还好，但我担心后续轨迹有偏，那才是我最想把 GAE 和 V-trace 拿来对照的地方。
+
+到头来，我最想看的实验还是很简单：固定控制任务和 learner，逐渐改变 lag，同时记录真实的策略分布差异和回报。下次再有人问我“落后三个版本要不要换算法”，我希望能拿出这样一张图来回答。
+
+## 参考文献 {#references}
+
+### 基础工作 {#foundations}
+
+1. [Kakade, S., & Langford, J. (2002). *Approximately Optimal Approximate Reinforcement Learning*. ICML.]{#ref-kakade}
+   性能差恒等式和策略改进的理论基础。
+
+2. [Schulman, J., et al. (2015). [Trust Region Policy Optimization](https://arxiv.org/abs/1502.05477). ICML.]{#ref-trpo}
+
+3. [Schulman, J., et al. (2016). [High-Dimensional Continuous Control Using Generalized Advantage Estimation](https://arxiv.org/abs/1506.02438). ICLR.]{#ref-gae}
+
+4. [Mnih, V., et al. (2016). [Asynchronous Methods for Deep Reinforcement Learning](https://arxiv.org/abs/1602.01783). ICML.]{#ref-a3c}
+
+5. [Schulman, J., et al. (2017). [Proximal Policy Optimization Algorithms](https://arxiv.org/abs/1707.06347).]{#ref-ppo}
+
+### 异步 RL 与 Off-Policy 策略优化 {#asynchronous-rl-and-off-policy-policy-optimization}
+
+6. [Espeholt, L., et al. (2018). [IMPALA: Scalable Distributed Deep-RL with Importance Weighted Actor-Learner Architectures](https://arxiv.org/abs/1802.01561). ICML.]{#ref-impala}
+
+7. [Luo, M., et al. (2020). [IMPACT: Importance Weighted Asynchronous Architectures with Clipped Target Networks](https://arxiv.org/abs/1912.00167). ICLR.]{#ref-impact}
+
+8. [Petrenko, A., et al. (2020). [Sample Factory: Egocentric 3D Control from Pixels at 100000 FPS with Asynchronous Reinforcement Learning](https://arxiv.org/abs/2006.11751). ICML.]{#ref-sample-factory}
+
+9. [Andrychowicz, M., et al. (2021). [What Matters for On-Policy Deep Actor-Critic Methods? A Large-Scale Study](https://arxiv.org/abs/2006.05990). ICLR.]{#ref-estimators}
+
+10. [Queeney, J., et al. (2021). [Generalized Proximal Policy Optimization with Sample Reuse](https://arxiv.org/abs/2111.00072). NeurIPS.]{#ref-geppo}
+
+11. [Rudin, N., et al. (2021). [Learning to Walk in Minutes Using Massively Parallel Deep Reinforcement Learning](https://arxiv.org/abs/2109.11978). CoRL.]{#ref-legged-gym}
+
+12. [Hilton, J., Cobbe, K., & Schulman, J. (2022). [Batch Size-Invariance for Policy Optimization](https://arxiv.org/abs/2110.00641). NeurIPS.]{#ref-decoupled-ppo}
+
+### LLM 的异步强化学习 {#modern-asynchronous-llm-rl}
+
+13. [Fu, W., et al. (2025). [AReaL: A Large-Scale Asynchronous Reinforcement Learning System for Language Reasoning](https://arxiv.org/abs/2505.24298). NeurIPS.]{#ref-areal}
+
+14. [Piché, A., et al. (2025). [PipelineRL: Faster On-policy Reinforcement Learning for Long Sequence Generation](https://arxiv.org/abs/2509.19128).]{#ref-pipelinerl}
+
+15. [Yao, F., et al. (2025). [On the Rollout-Training Mismatch in Modern RL Systems](https://openreview.net/pdf/325f91538e61ba160793adc5029888c00d06fa7a.pdf). NeurIPS Workshop on Efficient Reasoning.]{#ref-mismatch}
+
+16. [Li, X., Wu, S., & Shen, Z. (2026). [A-3PO: Accelerating Asynchronous LLM Training with Staleness-aware Proximal Policy Approximation](https://arxiv.org/abs/2512.06547). Reinforcement Learning Conference.]{#ref-a3po}
+
+17. [[Wu et al., *LlamaRL: A Distributed Asynchronous Reinforcement Learning Framework for Efficient Large-scale LLM Training*](https://arxiv.org/abs/2505.24034), 2025 preprint.]{#ref-llamarl}
+
+### 实现与技术资料 {#implementation-sources}
+
+18. [[Legged Gym repository](https://github.com/leggedrobotics/legged_gym) and [the base configuration used in Figure 12](https://github.com/leggedrobotics/legged_gym/blob/8fa29acc6fd1910c3d9659eef6310bdd301cde0a/legged_gym/envs/base/legged_robot_config.py).]{#ref-legged-code}
+
+19. [AReaL project. [Staleness manager implementation](https://github.com/areal-project/AReaL/blob/main/areal/infra/staleness_manager.py).]{#ref-areal-code}
+
+20. [ServiceNow (2025). [PipelineRL technical blog](https://huggingface.co/blog/ServiceNow/pipelinerl).]{#ref-pipeline-blog}
+
+```{=html}
+<script src="../../../posts/asynchronous-rl/article.js" defer></script>
+```

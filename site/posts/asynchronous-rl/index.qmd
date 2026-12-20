@@ -1,4 +1,7 @@
 ---
+header-includes: |
+  <link rel="alternate" hreflang="en" href="https://eddie-yz.github.io/posts/asynchronous-rl/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://eddie-yz.github.io/zh/posts/asynchronous-rl/">
 title: "Rethinking PPO in Asynchronous Reinforcement Learning"
 subtitle: "The Price of Training Efficiency"
 date: "2026-12"

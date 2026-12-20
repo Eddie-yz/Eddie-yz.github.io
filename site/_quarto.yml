@@ -1,5 +1,6 @@
 project:
   type: website
+  resources: [language.js]
 lang: en
 website:
   title: Eddie Zhao
@@ -13,4 +14,7 @@ format:
     theme: cosmo
     css: styles.css
     html-math-method: mathml
-    include-in-header: _analytics.html
+    include-in-header:
+      - _analytics.html
+      - text: |
+          <script defer src="/language.js"></script>

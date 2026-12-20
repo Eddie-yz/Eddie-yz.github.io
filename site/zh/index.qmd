@@ -1,0 +1,20 @@
+---
+header-includes: |
+  <link rel="alternate" hreflang="en" href="https://eddie-yz.github.io/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://eddie-yz.github.io/zh/">
+title: "技术笔记"
+description: "记录我在自动驾驶、感知、机器人和强化学习方面的技术思考。很多问题，都始于日常工作里一个让我好奇的细节。"
+body-classes: blog-home
+listing:
+  contents:
+    - posts
+    - title: "Distributional RL（仅英文）"
+      path: ../posts/distributional-rl/index.qmd
+      date: "2026-08"
+  type: default
+  fields: [title, subtitle, date]
+  date-format: "YYYY年M月"
+  sort: "date asc"
+  sort-ui: false
+  filter-ui: false
+---
